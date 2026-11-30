@@ -1,10 +1,17 @@
 [package]
 name = "anymail-core"
-description = "Orchestration for AnyMail: configuration, accounts, outbound queue with exponential backoff"
+description = "Orchestration for AnyMail: configuration, outbound queue with exponential backoff"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+
+# The backend choice is forwarded to anymail-send so the whole workspace
+# agrees on exactly one backend (mirrors PRD §6 feature gating).
+[features]
+default = ["backend-direct"]
+backend-direct = ["anymail-send/backend-direct"]
+backend-directmail = ["anymail-send/backend-directmail"]
 
 [dependencies]
 anymail-send = { workspace = true }
@@ -13,3 +20,6 @@ toml = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
