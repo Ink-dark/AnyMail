@@ -1,0 +1,27 @@
+[package]
+name = "aliyun-dm"
+description = "Safe Rust wrapper for Aliyun DirectMail (SingleSendMail / BatchSendMail) built on aliyun-dm-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+categories = ["email", "api-bindings"]
+keywords = ["aliyun", "directmail", "email", "sdk"]
+
+[features]
+default = []
+# Tokio-based async methods (`*_async`).
+async = ["dep:tokio"]
+
+[dependencies]
+aliyun-dm-sys = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+base64 = { workspace = true }
+hmac = { workspace = true }
+sha1 = { workspace = true }
+percent-encoding = { workspace = true }

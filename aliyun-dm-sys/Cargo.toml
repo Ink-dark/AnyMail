@@ -1,0 +1,23 @@
+[package]
+name = "aliyun-dm-sys"
+description = "Raw FFI bindings to the vendored C shim for Aliyun DirectMail"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+links = "aliyun_dm"
+build = "build.rs"
+categories = ["external-ffi-bindings", "email"]
+keywords = ["aliyun", "directmail", "ffi", "email"]
+
+[features]
+default = ["static"]
+# Compile the vendored C sources with `cc` (no preinstalled library needed).
+static = []
+# Link against a prebuilt system `libaliyun_dm` instead of compiling.
+dynamic = []
+
+[dependencies]
+
+[build-dependencies]
+cc = "1"

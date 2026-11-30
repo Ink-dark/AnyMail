@@ -1,0 +1,28 @@
+[package]
+name = "anymail-send"
+description = "Outbound mail backends for AnyMail: compile-time choice of direct SMTP delivery or Aliyun DirectMail"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# Exactly one backend must be selected; the workspace default is `direct`.
+default = ["backend-direct"]
+backend-direct = ["dep:lettre", "dep:mail-auth", "dep:hickory-resolver", "dep:tokio", "dep:uuid"]
+backend-directmail = ["dep:aliyun-dm", "dep:tokio"]
+
+[dependencies]
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+lettre = { workspace = true, optional = true }
+mail-auth = { workspace = true, optional = true }
+hickory-resolver = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+aliyun-dm = { workspace = true, optional = true, features = ["async"] }
+
+[dev-dependencies]
+tokio = { workspace = true }

@@ -1,0 +1,1 @@
+//! Placeholder — full implementation follows.

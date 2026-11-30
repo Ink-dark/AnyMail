@@ -1,0 +1,21 @@
+[package]
+name = "anymail-store"
+description = "Storage layer for AnyMail: Maildir, SQLite metadata, attachment offload"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anymail-core = { workspace = true }
+rusqlite = { workspace = true }
+reqwest = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+hmac = { workspace = true }
+sha1 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+mail-parser = "0.9"

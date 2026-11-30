@@ -1,0 +1,9 @@
+/target
+Cargo.lock
+*.key
+*.pem
+!tests/fixtures/*.pem
+*.db
+*.sqlite
+anymail.toml
+.DS_Store

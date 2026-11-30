@@ -1,0 +1,20 @@
+[package]
+name = "anymail-smtp"
+description = "SMTP receiving server for AnyMail: RFC 5321 state machine, STARTTLS, SPF, anti-open-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anymail-core = { workspace = true }
+anymail-store = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+viaspf = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+mail-parser = "0.9"

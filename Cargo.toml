@@ -1,0 +1,70 @@
+[workspace]
+resolver = "2"
+members = [
+    "aliyun-dm-sys",
+    "aliyun-dm",
+    "anymail-send",
+    "anymail-store",
+    "anymail-smtp",
+    "anymail-core",
+    "anymail",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ink-dark/AnyMail"
+rust-version = "1.85"
+
+[workspace.dependencies]
+# async runtime
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs", "signal"] }
+# errors
+thiserror = "2"
+anyhow = "1"
+# serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+# logging / metrics
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+prometheus = { version = "0.13", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+# encoding / crypto
+base64 = "0.22"
+hmac = "0.12"
+sha1 = "0.10"
+sha2 = "0.10"
+rand = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1", features = ["v4"] }
+argon2 = "0.5"
+percent-encoding = "2"
+# storage
+rusqlite = { version = "0.32", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+# tls
+rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+rustls-pemfile = "2"
+# dns / mail protocols
+hickory-resolver = "0.24"
+viaspf = "0.5"
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1", "tokio1-rustls", "ring", "rustls-native-certs"] }
+mail-auth = "0.6"
+rsa = { version = "0.9", features = ["pem", "sha2"] }
+# cli
+clap = { version = "4", features = ["derive"] }
+# internal crates
+aliyun-dm-sys = { path = "aliyun-dm-sys" }
+aliyun-dm = { path = "aliyun-dm" }
+anymail-send = { path = "anymail-send" }
+anymail-store = { path = "anymail-store" }
+anymail-smtp = { path = "anymail-smtp" }
+anymail-core = { path = "anymail-core" }
+
+[profile.release]
+lto = "thin"
+strip = true
