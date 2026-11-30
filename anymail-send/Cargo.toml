@@ -9,7 +9,7 @@ repository.workspace = true
 [features]
 # Exactly one backend must be selected; the workspace default is `direct`.
 default = ["backend-direct"]
-backend-direct = ["dep:lettre", "dep:mail-auth", "dep:hickory-resolver", "dep:tokio", "dep:uuid"]
+backend-direct = ["dep:lettre", "dep:hickory-resolver", "dep:tokio", "dep:uuid"]
 backend-directmail = ["dep:aliyun-dm", "dep:tokio"]
 
 [dependencies]
@@ -17,7 +17,6 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 lettre = { workspace = true, optional = true }
-mail-auth = { workspace = true, optional = true }
 hickory-resolver = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
@@ -26,3 +25,7 @@ aliyun-dm = { workspace = true, optional = true, features = ["async"] }
 
 [dev-dependencies]
 tokio = { workspace = true }
+base64 = { workspace = true }
+rsa = { workspace = true }
+rand = { workspace = true }
+sha2 = { workspace = true }

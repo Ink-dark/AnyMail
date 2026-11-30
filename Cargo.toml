@@ -52,7 +52,7 @@ rustls-pemfile = "2"
 # dns / mail protocols
 hickory-resolver = "0.24"
 viaspf = "0.5"
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1", "tokio1-rustls", "ring", "rustls-native-certs"] }
+lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1", "tokio1-rustls", "ring", "rustls-native-certs", "dkim"] }
 mail-auth = "0.6"
 rsa = { version = "0.9", features = ["pem", "sha2"] }
 # cli
