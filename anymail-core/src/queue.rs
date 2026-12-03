@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anymail_send::{Mail, Receipt, Sender};
+use anymail_send::{Mail, Receipt, SendError, Sender};
 use serde_json::{json, Value};
 
 use crate::backoff::backoff_delay;
@@ -216,18 +216,33 @@ pub struct BatchOutcome {
     pub dead: usize,
 }
 
+/// Outbound transport used by the queue worker.
+///
+/// Implemented for the compiled [`Sender`]; the trait exists so the retry
+/// state machine can be exercised end-to-end with a controllable transport.
+pub trait MailTransport: Send + Sync {
+    /// Attempts delivery once.
+    fn deliver(&self, mail: &Mail) -> impl Future<Output = Result<Receipt, SendError>> + Send;
+}
+
+impl MailTransport for Sender {
+    async fn deliver(&self, mail: &Mail) -> Result<Receipt, SendError> {
+        self.send(mail).await
+    }
+}
+
 /// Delivers queued mail through the compiled backend.
-pub struct QueueWorker<Q: OutboundQueue> {
+pub struct QueueWorker<Q: OutboundQueue, T: MailTransport = Sender> {
     queue: Arc<Q>,
-    sender: Arc<Sender>,
+    sender: Arc<T>,
     cfg: QueueConfig,
     counters: QueueCounters,
 }
 
-impl<Q: OutboundQueue> QueueWorker<Q> {
+impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
     /// Builds a worker. `sender` is the backend handle built once at startup
     /// (its DKIM key and DNS resolver are reused for every message).
-    pub fn new(queue: Arc<Q>, sender: Arc<Sender>, cfg: QueueConfig) -> Self {
+    pub fn new(queue: Arc<Q>, sender: Arc<T>, cfg: QueueConfig) -> Self {
         Self {
             queue,
             sender,
@@ -254,7 +269,7 @@ impl<Q: OutboundQueue> QueueWorker<Q> {
 
         for item in items {
             let id = item.id;
-            match self.sender.send(&item.mail).await {
+            match self.sender.deliver(&item.mail).await {
                 Ok(receipt) => {
                     tracing::info!(
                         queue_id = id,
@@ -397,5 +412,196 @@ mod tests {
             assert_eq!(QueueStatus::parse(status.as_str()), Some(status));
         }
         assert_eq!(QueueStatus::parse("bogus"), None);
+    }
+
+    // -- Queue worker state machine (with fake storage + transport) --------
+
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    /// In-memory queue recording the transitions the worker performs.
+    #[derive(Default)]
+    struct FakeQueue {
+        pending: Mutex<Vec<QueueItem>>,
+        sent: Mutex<Vec<i64>>,
+        retried: Mutex<Vec<(i64, Duration)>>,
+        dead: Mutex<Vec<i64>>,
+    }
+
+    impl FakeQueue {
+        fn with(items: Vec<QueueItem>) -> Self {
+            Self {
+                pending: Mutex::new(items),
+                ..Self::default()
+            }
+        }
+    }
+
+    impl OutboundQueue for FakeQueue {
+        async fn enqueue(&self, _mail: Mail) -> Result<i64, QueueError> {
+            Ok(0)
+        }
+
+        async fn claim_due(&self, limit: usize) -> Result<Vec<QueueItem>, QueueError> {
+            let mut pending = self.pending.lock().unwrap();
+            let n = limit.min(pending.len());
+            Ok(pending.drain(..n).collect())
+        }
+
+        async fn mark_sent(&self, id: i64, _receipt: &Receipt) -> Result<(), QueueError> {
+            self.sent.lock().unwrap().push(id);
+            Ok(())
+        }
+
+        async fn mark_retry(
+            &self,
+            id: i64,
+            delay: Duration,
+            _error: &str,
+        ) -> Result<(), QueueError> {
+            self.retried.lock().unwrap().push((id, delay));
+            Ok(())
+        }
+
+        async fn mark_dead(&self, id: i64, _error: &str) -> Result<(), QueueError> {
+            self.dead.lock().unwrap().push(id);
+            Ok(())
+        }
+
+        async fn stats(&self) -> Result<QueueStats, QueueError> {
+            Ok(QueueStats {
+                pending: self.pending.lock().unwrap().len() as u64,
+                sent: self.sent.lock().unwrap().len() as u64,
+                dead: self.dead.lock().unwrap().len() as u64,
+            })
+        }
+    }
+
+    /// Scripted transport: pops one outcome per delivery.
+    struct FakeTransport {
+        steps: Mutex<VecDeque<Step>>,
+    }
+
+    enum Step {
+        Ok,
+        Retryable,
+        Fatal,
+    }
+
+    impl FakeTransport {
+        fn new(steps: impl IntoIterator<Item = Step>) -> Self {
+            Self {
+                steps: Mutex::new(steps.into_iter().collect()),
+            }
+        }
+    }
+
+    /// A transient error that the retry policy must reschedule.
+    fn retryable_error() -> SendError {
+        #[cfg(feature = "backend-direct")]
+        {
+            SendError::Delivery {
+                host: "mx.test".into(),
+                message: "451 temporary failure".into(),
+            }
+        }
+        #[cfg(feature = "backend-directmail")]
+        {
+            SendError::Dm(aliyun_dm::DmError::Api {
+                http_status: 500,
+                code: Some("Throttling".into()),
+                message: "slow down".into(),
+                request_id: None,
+            })
+        }
+    }
+
+    impl MailTransport for FakeTransport {
+        async fn deliver(&self, _mail: &Mail) -> Result<Receipt, SendError> {
+            match self.steps.lock().unwrap().pop_front() {
+                Some(Step::Ok) | None => Ok(Receipt::default()),
+                Some(Step::Retryable) => Err(retryable_error()),
+                Some(Step::Fatal) => Err(SendError::InvalidMail("bad recipient".into())),
+            }
+        }
+    }
+
+    fn item(id: i64, attempts: u32) -> QueueItem {
+        QueueItem {
+            id,
+            mail: Mail {
+                from: "you@example.com".into(),
+                from_alias: None,
+                to: vec!["a@b.org".into()],
+                subject: "queued".into(),
+                text: Some("body".into()),
+                html: None,
+            },
+            attempts,
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_marks_delivered_messages_sent() {
+        let queue = Arc::new(FakeQueue::with(vec![item(1, 1)]));
+        let transport = Arc::new(FakeTransport::new([Step::Ok]));
+        let worker = QueueWorker::new(queue.clone(), transport, cfg());
+
+        let outcome = worker.run_once().await.expect("scan");
+        assert_eq!(
+            outcome,
+            BatchOutcome {
+                claimed: 1,
+                delivered: 1,
+                retried: 0,
+                dead: 0,
+            }
+        );
+        assert_eq!(*queue.sent.lock().unwrap(), vec![1]);
+        assert_eq!(worker.counters().delivered.load(Ordering::Relaxed), 1);
+        assert_eq!(queue.stats().await.unwrap().sent, 1);
+    }
+
+    #[tokio::test]
+    async fn worker_reschedules_retryable_failures() {
+        let queue = Arc::new(FakeQueue::with(vec![item(7, 1)]));
+        let transport = Arc::new(FakeTransport::new([Step::Retryable]));
+        let worker = QueueWorker::new(queue.clone(), transport, cfg());
+
+        let outcome = worker.run_once().await.expect("scan");
+        assert_eq!(outcome.retried, 1);
+        assert_eq!(outcome.dead, 0);
+        // First retry waits the base backoff (60s in `cfg`).
+        assert_eq!(
+            *queue.retried.lock().unwrap(),
+            vec![(7, Duration::from_secs(60))]
+        );
+        assert!(queue.sent.lock().unwrap().is_empty());
+        assert_eq!(worker.counters().retried.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn worker_kills_non_retryable_failures() {
+        let queue = Arc::new(FakeQueue::with(vec![item(3, 1)]));
+        let transport = Arc::new(FakeTransport::new([Step::Fatal]));
+        let worker = QueueWorker::new(queue.clone(), transport, cfg());
+
+        let outcome = worker.run_once().await.expect("scan");
+        assert_eq!(outcome.dead, 1);
+        assert!(queue.retried.lock().unwrap().is_empty());
+        assert_eq!(*queue.dead.lock().unwrap(), vec![3]);
+        assert_eq!(worker.counters().dead.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn worker_gives_up_once_attempts_are_exhausted() {
+        // `cfg().max_attempts == 3`: a failure on the third attempt is final.
+        let queue = Arc::new(FakeQueue::with(vec![item(9, 3)]));
+        let transport = Arc::new(FakeTransport::new([Step::Retryable]));
+        let worker = QueueWorker::new(queue.clone(), transport, cfg());
+
+        let outcome = worker.run_once().await.expect("scan");
+        assert_eq!(outcome.dead, 1);
+        assert_eq!(*queue.dead.lock().unwrap(), vec![9]);
     }
 }

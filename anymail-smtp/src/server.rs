@@ -166,7 +166,7 @@ async fn serve_connection(
                 Ok(tls_stream) => {
                     tracing::debug!(%peer, "STARTTLS established");
                     let mut conn = Connection::new(tls_stream);
-                    let _ = conn.run(peer, &phase(&ctx, false)).await;
+                    let _ = conn.run_after_tls(peer, &phase(&ctx, false)).await;
                 }
                 Err(err) => tracing::debug!(%peer, error = %err, "TLS handshake failed"),
             }

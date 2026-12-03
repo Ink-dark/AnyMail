@@ -118,3 +118,7 @@ cargo test --workspace --no-default-features --features backend-directmail
 覆盖点包括：SMTP 状态机（EHLO/MAIL/RCPT/DATA 顺序、点转义、超长消息、灰名单、反中继）、
 STARTTLS 升级路径、SPF 判定（用桩解析器）、Maildir 原子落盘、附件转存与签名、
 队列认领/重试/退信、配置校验与后端 feature 一致性。
+
+`anymail/tests/full_flow.rs` 另有端到端测试：真实 TCP 收信 → Maildir/SQLite/附件转存 →
+出站入队 → 队列投递，真实证书的 STARTTLS 握手，队列「重试 → 退信」状态机，
+以及 `check-config` / `gen-dkim-key` / `accounts` 的 CLI 黑盒验证。

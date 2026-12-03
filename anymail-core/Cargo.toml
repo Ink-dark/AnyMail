@@ -28,3 +28,5 @@ chrono = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+# Only used to build a retryable DirectMail error in the queue tests.
+aliyun-dm = { workspace = true }

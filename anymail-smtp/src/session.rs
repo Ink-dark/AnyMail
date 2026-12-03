@@ -129,11 +129,34 @@ where
         peer: SocketAddr,
         ctx: &SessionContext,
     ) -> std::io::Result<SessionOutcome> {
+        self.run_inner(peer, ctx, true).await
+    }
+
+    /// Runs a session on a stream that already completed a TLS handshake.
+    ///
+    /// RFC 3207 §4.2 forbids a second greeting after STARTTLS, so the state
+    /// machine starts directly at the command loop.
+    pub async fn run_after_tls(
+        &mut self,
+        peer: SocketAddr,
+        ctx: &SessionContext,
+    ) -> std::io::Result<SessionOutcome> {
+        self.run_inner(peer, ctx, false).await
+    }
+
+    async fn run_inner(
+        &mut self,
+        peer: SocketAddr,
+        ctx: &SessionContext,
+        greet: bool,
+    ) -> std::io::Result<SessionOutcome> {
         let policy = Arc::clone(&ctx.config.policy);
         let timeout = policy.idle_timeout;
 
-        self.reply(&format!("220 {} ESMTP AnyMail", policy.helo_domain))
-            .await?;
+        if greet {
+            self.reply(&format!("220 {} ESMTP AnyMail", policy.helo_domain))
+                .await?;
+        }
 
         let mut helo: Option<String> = None;
         let mut tx: Option<Transaction> = None;

@@ -49,3 +49,9 @@ chrono = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+# STARTTLS end-to-end test: self-signed certificate + TLS client.
+rcgen = "0.13"
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+# Building a retryable DirectMail error in the queue tests.
+aliyun-dm = { workspace = true }
