@@ -6,15 +6,26 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# Forwarded backend selection (see anymail-core/Cargo.toml).
+[features]
+default = ["backend-direct"]
+backend-direct = ["anymail-core/backend-direct", "anymail-store/backend-direct"]
+backend-directmail = ["anymail-core/backend-directmail", "anymail-store/backend-directmail"]
+
 [dependencies]
-anymail-core = { workspace = true }
-anymail-store = { workspace = true }
+anymail-core = { workspace = true, default-features = false }
+anymail-store = { workspace = true, default-features = false }
 tokio = { workspace = true }
 tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 viaspf = { workspace = true }
+async-trait = "0.1"
+hickory-resolver = { workspace = true }
 chrono = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 mail-parser = "0.9"
+
+[dev-dependencies]
+tempfile = "3"

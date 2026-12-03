@@ -1,0 +1,53 @@
+# AnyMail 配置示例。完整字段与默认值见 anymail-core/src/config.rs。
+[server]
+listen = "0.0.0.0:25"
+# 必须与出口 IP 的 PTR 记录一致
+helo_domain = "mail.yourdomain.com"
+
+[send]
+# direct | directmail，必须与编译时的 feature 一致
+backend = "direct"
+
+[send.direct]
+dkim_selector = "default"
+dkim_key_path = "/etc/anymail/dkim.key"
+# 可选：d= 域名覆盖，默认取 From 域
+# dkim_domain = "yourdomain.com"
+# IP 预热期建议调低
+rate_limit_per_minute = 30
+opportunistic_tls = true
+connect_timeout_secs = 30
+
+[send.directmail]
+region = "cn-hangzhou"
+from_alias = "noreply"
+# AccessKey 走环境变量 ALIBABA_CLOUD_ACCESS_KEY_ID / _SECRET，不写在这里
+
+[smtp]
+# 只为这些域收信；其余域一律 550（反开放中继）
+local_domains = ["yourdomain.com"]
+# Let's Encrypt fullchain.pem / privkey.pem；两者都配置才启用 STARTTLS
+# tls_cert = "/etc/letsencrypt/live/mail.yourdomain.com/fullchain.pem"
+# tls_key = "/etc/letsencrypt/live/mail.yourdomain.com/privkey.pem"
+max_message_size = 26214400
+greylist = true
+greylist_window_secs = 300
+
+[store]
+maildir = "/var/mail/anymail"
+db_path = "/var/lib/anymail/anymail.db"
+# 超过该大小的消息，附件转存
+attachment_threshold = 2097152
+attachment_store = "local"          # local | oss
+# oss_bucket = "anymail-attachments"
+# oss_region = "oss-cn-hangzhou"
+
+[queue]
+max_attempts = 8
+backoff_base_secs = 60
+backoff_max_secs = 43200
+poll_interval_secs = 10
+batch_size = 16
+
+[metrics]
+listen = "0.0.0.0:9100"

@@ -46,17 +46,18 @@ impl DmError {
     /// retry (rate limits, throttling, network issues).
     pub fn is_retryable(&self) -> bool {
         match self {
-            DmError::Ffi {
-                code, ..
-            } => {
+            DmError::Ffi { code, .. } => {
                 use aliyun_dm_sys::{DM_E_CONNECT, DM_E_IO, DM_E_TIMEOUT};
                 matches!(*code, DM_E_CONNECT | DM_E_IO | DM_E_TIMEOUT)
             }
             DmError::Api { code, .. } => {
                 matches!(
                     code.as_deref(),
-                    Some("Throttling") | Some("ThrottlingUser") | Some("ThrottlingIP")
-                        | Some("InternalError") | Some("ServiceUnavailable")
+                    Some("Throttling")
+                        | Some("ThrottlingUser")
+                        | Some("ThrottlingIP")
+                        | Some("InternalError")
+                        | Some("ServiceUnavailable")
                 )
             }
             DmError::InvalidConfig(_)

@@ -1,15 +1,30 @@
 [package]
 name = "anymail-core"
-description = "Orchestration for AnyMail: configuration, accounts, outbound queue with exponential backoff"
+description = "Orchestration for AnyMail: configuration, outbound queue with exponential backoff"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# Same build matrix as the PRD (§6): exactly one backend at a time. The
+# features are forwarded down to anymail-send so the whole graph agrees on
+# the compiled backend. Intermediate crates default to `backend-direct` so
+# they stay independently buildable; the final binary disables defaults and
+# forwards its own selection.
+[features]
+default = ["backend-direct"]
+backend-direct = ["anymail-send/backend-direct"]
+backend-directmail = ["anymail-send/backend-directmail"]
+
 [dependencies]
-anymail-send = { workspace = true }
+anymail-send = { workspace = true, default-features = false }
 serde = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 serde_json = { workspace = true }
+tokio = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

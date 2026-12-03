@@ -56,14 +56,19 @@ lettre = { version = "0.11", default-features = false, features = ["smtp-transpo
 mail-auth = "0.6"
 rsa = { version = "0.9", features = ["pem", "sha2"] }
 # cli
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 # internal crates
+#
+# `default-features = false` is declared here (not at the use site) so member
+# crates can really opt out of the default backend: Cargo ignores a
+# `default-features = false` override when the workspace dependency leaves it
+# implicit. The send backend is selected exactly once, by the final binary.
 aliyun-dm-sys = { path = "aliyun-dm-sys" }
 aliyun-dm = { path = "aliyun-dm" }
-anymail-send = { path = "anymail-send" }
-anymail-store = { path = "anymail-store" }
-anymail-smtp = { path = "anymail-smtp" }
-anymail-core = { path = "anymail-core" }
+anymail-send = { path = "anymail-send", default-features = false }
+anymail-store = { path = "anymail-store", default-features = false }
+anymail-smtp = { path = "anymail-smtp", default-features = false }
+anymail-core = { path = "anymail-core", default-features = false }
 
 [profile.release]
 lto = "thin"

@@ -11,7 +11,7 @@
 //! ```no_run
 //! use aliyun_dm::{DmClient, DmConfig, SingleSendMailRequest};
 //!
-//! # async fn example() -> Result<(), aliyun_dm::DmError> {
+//! # fn example() -> Result<(), aliyun_dm::DmError> {
 //! let client = DmClient::new(DmConfig {
 //!     access_key_id: "AKID".into(),
 //!     access_key_secret: std::env::var("ALIBABA_CLOUD_ACCESS_KEY_SECRET").unwrap_or_default(),
@@ -32,7 +32,7 @@
 //!     html_body: Some("<p>Hello <b>HTML</b></p>".into()),
 //!     click_trace: false,
 //! };
-//! let receipt = client.single_send_mail_async(&req).await?;
+//! let receipt = client.single_send_mail(&req)?;
 //! println!("env id: {}", receipt.env_id);
 //! # Ok(())
 //! # }
@@ -138,7 +138,11 @@ pub struct Receipt {
 
 impl fmt::Display for Receipt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "receipt(request_id={}, env_id={})", self.request_id, self.env_id)
+        write!(
+            f,
+            "receipt(request_id={}, env_id={})",
+            self.request_id, self.env_id
+        )
     }
 }
 
@@ -232,7 +236,9 @@ impl DmClient {
             sys::dm_client_set_timeout_ms(raw.ptr, config.timeout.as_millis() as _);
             sys::dm_client_set_use_tls(raw.ptr, config.use_tls.into());
         }
-        Ok(Self { inner: Arc::new(Mutex::new(raw)) })
+        Ok(Self {
+            inner: Arc::new(Mutex::new(raw)),
+        })
     }
 
     /// Sends mail via the `SingleSendMail` action.
@@ -290,11 +296,20 @@ impl DmClient {
             (match action {
                 Action::SingleSendMail => sys::dm_single_send_mail,
                 Action::BatchSendMail => sys::dm_batch_send_mail,
-            })(guard.ptr, params.as_ptr(), params.len(), &mut body, &mut body_len)
+            })(
+                guard.ptr,
+                params.as_ptr(),
+                params.len(),
+                &mut body,
+                &mut body_len,
+            )
         };
 
         // Wrap the returned buffer so it is always released via dm_free_buffer.
-        let raw_body = RawBody { ptr: body, len: body_len };
+        let raw_body = RawBody {
+            ptr: body,
+            len: body_len,
+        };
 
         if rc != sys::DM_OK {
             let err = if rc == sys::DM_E_HTTP {
@@ -393,7 +408,10 @@ struct Params {
 
 impl Params {
     fn new() -> Self {
-        Self { pairs: Vec::new(), params: Vec::new() }
+        Self {
+            pairs: Vec::new(),
+            params: Vec::new(),
+        }
     }
 
     fn push(&mut self, key: &str, value: &str) -> Result<(), DmError> {
@@ -421,14 +439,13 @@ fn single_send_params(req: &SingleSendMailRequest) -> Result<Params, DmError> {
     let mut p = Params::new();
     p.push("AccountName", &req.account_name)?;
     p.push("AddressType", &req.address_type.to_string())?;
-    p.push("ReplyToAddr", if req.reply_to_addr { "true" } else { "false" })?;
+    p.push(
+        "ReplyToAddr",
+        if req.reply_to_addr { "true" } else { "false" },
+    )?;
     p.push(
         "ToAddress",
-        &req.to_address
-            .iter()
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(","),
+        &req.to_address.iter().cloned().collect::<Vec<_>>().join(","),
     )?;
     p.push("Subject", &req.subject)?;
     if req.text_body.is_none() && req.html_body.is_none() {
@@ -451,7 +468,10 @@ fn single_send_params(req: &SingleSendMailRequest) -> Result<Params, DmError> {
     p.params = p
         .pairs
         .iter()
-        .map(|(k, v)| sys::dm_param { key: k.as_ptr(), value: v.as_ptr() })
+        .map(|(k, v)| sys::dm_param {
+            key: k.as_ptr(),
+            value: v.as_ptr(),
+        })
         .collect();
     Ok(p)
 }
@@ -465,13 +485,19 @@ fn batch_send_params(req: &BatchSendMailRequest) -> Result<Params, DmError> {
         p.push("FromAlias", a)?;
     }
     p.push("AddressType", &req.address_type.to_string())?;
-    p.push("ReplyToAddr", if req.reply_to_addr { "true" } else { "false" })?;
+    p.push(
+        "ReplyToAddr",
+        if req.reply_to_addr { "true" } else { "false" },
+    )?;
     p.push("ClickTrace", if req.click_trace { "1" } else { "0" })?;
 
     p.params = p
         .pairs
         .iter()
-        .map(|(k, v)| sys::dm_param { key: k.as_ptr(), value: v.as_ptr() })
+        .map(|(k, v)| sys::dm_param {
+            key: k.as_ptr(),
+            value: v.as_ptr(),
+        })
         .collect();
     Ok(p)
 }

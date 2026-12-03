@@ -6,15 +6,33 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+# Build matrix (PRD §6):
+#   cargo build --release --no-default-features --features backend-direct
+#   cargo build --release --no-default-features --features backend-directmail
+[features]
+default = ["backend-direct"]
+backend-direct = [
+    "anymail-core/backend-direct",
+    "anymail-send/backend-direct",
+    "anymail-store/backend-direct",
+    "anymail-smtp/backend-direct",
+]
+backend-directmail = [
+    "anymail-core/backend-directmail",
+    "anymail-send/backend-directmail",
+    "anymail-store/backend-directmail",
+    "anymail-smtp/backend-directmail",
+]
+
 [[bin]]
 name = "anymail"
 path = "src/main.rs"
 
 [dependencies]
-anymail-core = { workspace = true }
-anymail-send = { workspace = true }
-anymail-smtp = { workspace = true }
-anymail-store = { workspace = true }
+anymail-core = { workspace = true, default-features = false }
+anymail-send = { workspace = true, default-features = false }
+anymail-smtp = { workspace = true, default-features = false }
+anymail-store = { workspace = true, default-features = false }
 tokio = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }
@@ -25,3 +43,9 @@ axum = { workspace = true }
 rsa = { workspace = true }
 rand = { workspace = true }
 serde_json = { workspace = true }
+argon2 = { workspace = true }
+base64 = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

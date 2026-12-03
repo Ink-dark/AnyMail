@@ -93,7 +93,10 @@ impl Mail {
     /// recipient, and some body content.
     pub fn validate(&self) -> Result<(), SendError> {
         if self.from.is_empty() || !self.from.contains('@') {
-            return Err(SendError::InvalidMail(format!("bad from address {:?}", self.from)));
+            return Err(SendError::InvalidMail(format!(
+                "bad from address {:?}",
+                self.from
+            )));
         }
         if self.to.is_empty() {
             return Err(SendError::InvalidMail("no recipients".into()));
@@ -112,7 +115,11 @@ impl Mail {
 
 impl fmt::Display for Mail {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "<{} -> {:?} subject={:?}>", self.from, self.to, self.subject)
+        write!(
+            f,
+            "<{} -> {:?} subject={:?}>",
+            self.from, self.to, self.subject
+        )
     }
 }
 
@@ -130,7 +137,11 @@ pub struct Receipt {
 }
 
 /// Name of the compiled backend, for metrics and diagnostics.
-pub const BACKEND_NAME: &str = if cfg!(feature = "backend-direct") { "direct" } else { "directmail" };
+pub const BACKEND_NAME: &str = if cfg!(feature = "backend-direct") {
+    "direct"
+} else {
+    "directmail"
+};
 
 #[cfg(feature = "backend-direct")]
 mod direct;

@@ -7,12 +7,15 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use hickory_resolver::TokioAsyncResolver;
 use lettre::address::Envelope;
-use lettre::message::dkim::{DkimCanonicalization, DkimCanonicalizationType, DkimConfig, DkimSigningAlgorithm, DkimSigningKey};
+use lettre::message::dkim::{
+    DkimCanonicalization, DkimCanonicalizationType, DkimConfig, DkimSigningAlgorithm,
+    DkimSigningKey,
+};
 use lettre::message::{Mailbox, Message, MultiPart};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
-use hickory_resolver::TokioAsyncResolver;
 
 use crate::{Mail, Receipt, SendError};
 
@@ -82,10 +85,17 @@ impl Sender {
                     .dkim_domain
                     .clone()
                     .unwrap_or_else(|| domain_of(&config.helo_domain));
-                let headers = ["From", "To", "Subject", "Date", "Message-ID", "MIME-Version"]
-                    .iter()
-                    .map(|h| lettre::message::header::HeaderName::new_from_ascii_str(h))
-                    .collect();
+                let headers = [
+                    "From",
+                    "To",
+                    "Subject",
+                    "Date",
+                    "Message-ID",
+                    "MIME-Version",
+                ]
+                .iter()
+                .map(|h| lettre::message::header::HeaderName::new_from_ascii_str(h))
+                .collect();
                 Some(DkimConfig::new(
                     selector.clone(),
                     domain,
@@ -106,7 +116,9 @@ impl Sender {
         };
 
         if config.rate_limit_per_minute == 0 {
-            return Err(SendError::Config("rate_limit_per_minute must be > 0".into()));
+            return Err(SendError::Config(
+                "rate_limit_per_minute must be > 0".into(),
+            ));
         }
 
         Ok(Self {
@@ -238,29 +250,39 @@ impl Sender {
             }
         }
 
-        conn.send(envelope, raw).await.map_err(|e| SendError::Delivery {
-            host: mx.to_owned(),
-            message: e.to_string(),
-        })?;
+        conn.send(envelope, raw)
+            .await
+            .map_err(|e| SendError::Delivery {
+                host: mx.to_owned(),
+                message: e.to_string(),
+            })?;
         let _ = conn.quit().await;
         Ok(())
     }
 
+    /// Synchronous half of the rate limiter: `None` means a slot was taken,
+    /// `Some(delay)` means the caller must wait before trying again.
+    ///
+    /// Keeping the lock strictly inside this non-async function guarantees
+    /// no `MutexGuard` is ever held across an await point (the send future
+    /// stays `Send`).
+    fn take_rate_slot(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut st = self.inner.rate.lock().expect("rate limiter poisoned");
+        let (start, count) = *st;
+        if now.duration_since(start) >= Duration::from_secs(60) {
+            *st = (now, 1);
+            return None;
+        }
+        if count < self.inner.config.rate_limit_per_minute {
+            *st = (start, count + 1);
+            return None;
+        }
+        Some(Duration::from_secs(60) - now.duration_since(start))
+    }
+
     async fn rate_limit(&self) {
-        loop {
-            let now = Instant::now();
-            let mut st = self.inner.rate.lock().expect("rate limiter poisoned");
-            let (start, count) = *st;
-            if now.duration_since(start) >= Duration::from_secs(60) {
-                *st = (now, 1);
-                return;
-            }
-            if count < self.inner.config.rate_limit_per_minute {
-                *st = (start, count + 1);
-                return;
-            }
-            let wait = Duration::from_secs(60) - now.duration_since(start);
-            drop(st);
+        while let Some(wait) = self.take_rate_slot() {
             tokio::time::sleep(wait).await;
         }
     }
@@ -286,7 +308,10 @@ impl Sender {
 
         let mut message = match (&mail.text, &mail.html) {
             (Some(text), Some(html)) => builder
-                .multipart(MultiPart::alternative_plain_html(text.clone(), html.clone()))
+                .multipart(MultiPart::alternative_plain_html(
+                    text.clone(),
+                    html.clone(),
+                ))
                 .map_err(|e| SendError::InvalidMail(e.to_string()))?,
             (Some(text), None) => {
                 use lettre::message::header::ContentType;
@@ -317,7 +342,9 @@ impl Sender {
 }
 
 fn domain_of(addr: &str) -> String {
-    addr.rsplit_once('@').map(|(_, d)| d.to_owned()).unwrap_or_else(|| addr.to_owned())
+    addr.rsplit_once('@')
+        .map(|(_, d)| d.to_owned())
+        .unwrap_or_else(|| addr.to_owned())
 }
 
 fn format_mailbox(addr: &str, alias: &Option<String>) -> String {
@@ -472,9 +499,13 @@ mod tests {
         // Verify body hash (bh=).
         let body = &raw_str[(hdr_end + 4)..];
         let canon_body = relaxed_body(body);
-        let bh = base64::engine::general_purpose::STANDARD
-            .encode(Sha256::digest(canon_body.as_bytes()));
-        assert_eq!(tags.get("bh").map(String::as_str), Some(bh.as_str()), "bh mismatch");
+        let bh =
+            base64::engine::general_purpose::STANDARD.encode(Sha256::digest(canon_body.as_bytes()));
+        assert_eq!(
+            tags.get("bh").map(String::as_str),
+            Some(bh.as_str()),
+            "bh mismatch"
+        );
 
         // The signature data stream (RFC 6376 §3.7, step 2) is the
         // canonicalized h= headers (each CRLF-terminated) followed by the
@@ -505,7 +536,11 @@ mod tests {
             let next = &raw[end..end + 2];
             if next == "\r\n" {
                 // Continuation if followed by WSP.
-                if bytes.get(end + 2).map(|c| c.is_ascii_whitespace()).unwrap_or(false) {
+                if bytes
+                    .get(end + 2)
+                    .map(|c| c.is_ascii_whitespace())
+                    .unwrap_or(false)
+                {
                     end += 2;
                     continue;
                 }

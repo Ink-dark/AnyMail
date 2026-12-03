@@ -56,7 +56,10 @@ fn spawn_one_shot_server(status: u16, body: &'static str) -> String {
         }
         let request = String::from_utf8_lossy(&buf);
         // Hand the first line to assertions via stderr for debugging.
-        eprintln!("mock-server received: {}", request.lines().next().unwrap_or(""));
+        eprintln!(
+            "mock-server received: {}",
+            request.lines().next().unwrap_or("")
+        );
 
         let reason = if status == 200 { "OK" } else { "Bad Request" };
         let response = format!(
@@ -75,10 +78,7 @@ fn spawn_one_shot_server(status: u16, body: &'static str) -> String {
 #[test]
 #[cfg_attr(miri, ignore)] // FFI cannot run under miri
 fn single_send_mail_success() {
-    let endpoint = spawn_one_shot_server(
-        200,
-        r#"{"RequestId":"req-123","EnvId":"env-456"}"#,
-    );
+    let endpoint = spawn_one_shot_server(200, r#"{"RequestId":"req-123","EnvId":"env-456"}"#);
     let client = DmClient::new(mock_config(endpoint)).expect("client");
     let receipt = client.single_send_mail(&basic_request()).expect("send");
     assert_eq!(receipt.request_id, "req-123");
@@ -93,9 +93,16 @@ fn api_error_is_parsed() {
         r#"{"RequestId":"r1","Code":"InvalidMailAddress","Message":"bad address"}"#,
     );
     let client = DmClient::new(mock_config(endpoint)).expect("client");
-    let err = client.single_send_mail(&basic_request()).expect_err("must fail");
+    let err = client
+        .single_send_mail(&basic_request())
+        .expect_err("must fail");
     match &err {
-        DmError::Api { http_status, code, message, request_id } => {
+        DmError::Api {
+            http_status,
+            code,
+            message,
+            request_id,
+        } => {
             assert_eq!(*http_status, 400);
             assert_eq!(code.as_deref(), Some("InvalidMailAddress"));
             assert_eq!(message, "bad address");
@@ -111,7 +118,9 @@ fn api_error_is_parsed() {
 fn connection_refused_is_retryable() {
     // Nothing listens on this port.
     let client = DmClient::new(mock_config("127.0.0.1:1".into())).expect("client");
-    let err = client.single_send_mail(&basic_request()).expect_err("must fail");
+    let err = client
+        .single_send_mail(&basic_request())
+        .expect_err("must fail");
     assert!(err.is_retryable(), "expected retryable, got {err:?}");
 }
 
@@ -140,7 +149,12 @@ fn signature_matches_reference_implementation() {
     // SAFETY: strings are valid CStrings; the handle is freed via the RAII
     // wrapper below (we must free manually here).
     let handle = unsafe {
-        sys::dm_client_new(c_ak.as_ptr(), c_sk.as_ptr(), c_region.as_ptr(), std::ptr::null())
+        sys::dm_client_new(
+            c_ak.as_ptr(),
+            c_sk.as_ptr(),
+            c_region.as_ptr(),
+            std::ptr::null(),
+        )
     };
     assert!(!handle.is_null());
     let c_nonce = CString::new(nonce).unwrap();
@@ -155,8 +169,14 @@ fn signature_matches_reference_implementation() {
     let k2 = CString::new("ToAddress").unwrap();
     let v2 = CString::new("dest@example.org").unwrap();
     let params = [
-        sys::dm_param { key: k1.as_ptr(), value: v1.as_ptr() },
-        sys::dm_param { key: k2.as_ptr(), value: v2.as_ptr() },
+        sys::dm_param {
+            key: k1.as_ptr(),
+            value: v1.as_ptr(),
+        },
+        sys::dm_param {
+            key: k2.as_ptr(),
+            value: v2.as_ptr(),
+        },
     ];
     let mut query = vec![0u8; 65536];
     let mut sig = vec![0u8; 64];

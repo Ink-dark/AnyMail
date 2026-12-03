@@ -113,6 +113,9 @@ mod tests {
     fn constants_match_header() {
         assert_eq!(DM_OK, 0);
         assert_eq!(DM_E_HTTP, -7);
-        assert_eq!(std::mem::size_of::<dm_param>(), 2 * std::mem::size_of::<*const c_char>());
+        assert_eq!(
+            std::mem::size_of::<dm_param>(),
+            2 * std::mem::size_of::<*const c_char>()
+        );
     }
 }

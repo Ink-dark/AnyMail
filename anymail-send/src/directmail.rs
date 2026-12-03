@@ -111,21 +111,31 @@ mod tests {
     use super::*;
     use crate::Mail;
 
-    #[tokio::test]
-    async fn missing_credentials_fail_fast() {
-        // Ensure the test does not inherit real credentials.
+    /// Serialises the two tests that mutate process environment variables.
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn clear_credentials() {
         unsafe {
             env::remove_var("ALIBABA_CLOUD_ACCESS_KEY_ID");
             env::remove_var("ALIBABA_CLOUD_ACCESS_KEY_SECRET");
             env::remove_var("ALIYUN_ACCESS_KEY_ID");
             env::remove_var("ALIYUN_ACCESS_KEY_SECRET");
         }
-        let err = Sender::from_config(DirectMailConfig::default()).expect_err("must fail");
-        assert!(matches!(err, SendError::Config(_)));
+    }
+
+    #[test]
+    fn missing_credentials_fail_fast() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_credentials();
+        match Sender::from_config(DirectMailConfig::default()) {
+            Ok(_) => panic!("sender construction must fail without credentials"),
+            Err(err) => assert!(matches!(err, SendError::Config(_))),
+        }
     }
 
     #[tokio::test]
     async fn invalid_mail_rejected_before_network() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             env::set_var("ALIBABA_CLOUD_ACCESS_KEY_ID", "test");
             env::set_var("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "test");
@@ -141,5 +151,6 @@ mod tests {
         };
         let err = sender.send(&mail).await.expect_err("must fail");
         assert!(matches!(err, SendError::InvalidMail(_)));
+        clear_credentials();
     }
 }
