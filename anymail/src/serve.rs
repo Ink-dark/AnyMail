@@ -218,9 +218,11 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let imaps_task = imaps.map(|server| tokio::spawn(server.run(wait_stop(stop_rx.clone()))));
 
     // Greylist rows are only useful for a few days; purge them periodically
-    // so the table (and every RCPT lookup) does not grow without bound.
+    // so the table (and every RCPT lookup) does not grow without bound. Dead
+    // queue rows are retained for diagnosis, then dropped by the same tick.
     let purge_db = Arc::clone(&db);
     let purge_stop = stop_rx.clone();
+    let dead_retention = config.queue.dead_retention_secs;
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(3600));
         ticker.tick().await;
@@ -233,6 +235,18 @@ pub async fn run(config_path: &Path) -> Result<()> {
                         }
                         Ok(_) => {}
                         Err(err) => tracing::warn!(error = %err, "greylist purge failed"),
+                    }
+                    if dead_retention > 0 {
+                        match purge_db
+                            .purge_dead_older_than(Duration::from_secs(dead_retention))
+                            .await
+                        {
+                            Ok(removed) if removed > 0 => {
+                                tracing::info!(removed, "purged expired dead queue rows");
+                            }
+                            Ok(_) => {}
+                            Err(err) => tracing::warn!(error = %err, "dead queue purge failed"),
+                        }
                     }
                 }
                 _ = wait_stop(purge_stop.clone()) => break,

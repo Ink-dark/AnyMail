@@ -212,6 +212,18 @@ impl AnyMailConfig {
                 "[queue].backoff_max_secs must be >= backoff_base_secs".into(),
             ));
         }
+        if self.queue.delivery_timeout_secs == 0 {
+            return Err(ConfigError::Semantic(
+                "[queue].delivery_timeout_secs must be > 0".into(),
+            ));
+        }
+        if self.queue.lease_secs <= self.queue.delivery_timeout_secs {
+            return Err(ConfigError::Semantic(
+                "[queue].lease_secs must exceed delivery_timeout_secs so a slow attempt \
+                 cannot be claimed twice"
+                    .into(),
+            ));
+        }
         if self.security.max_login_attempts == 0 {
             return Err(ConfigError::Semantic(
                 "[security].max_login_attempts must be > 0".into(),
@@ -498,6 +510,16 @@ pub struct QueueConfig {
     /// Envelope sender used for delivery status notifications (bounces).
     /// When unset the service uses `MAILER-DAEMON@<helo_domain>`.
     pub bounce_from: Option<String>,
+    /// Upper bound for one delivery attempt. A timed-out attempt is retried
+    /// with backoff instead of blocking the worker forever.
+    pub delivery_timeout_secs: u64,
+    /// How long a claimed row stays invisible to other workers. Must exceed
+    /// `delivery_timeout_secs`, otherwise a second worker can claim the same
+    /// message while the first attempt is still running.
+    pub lease_secs: u64,
+    /// Dead rows older than this are deleted automatically. `0` keeps them
+    /// forever (manual `/_ops/queue/purge` still works).
+    pub dead_retention_secs: u64,
 }
 
 impl Default for QueueConfig {
@@ -509,6 +531,9 @@ impl Default for QueueConfig {
             poll_interval_secs: 10,
             batch_size: 16,
             bounce_from: None,
+            delivery_timeout_secs: 300,
+            lease_secs: 600,
+            dead_retention_secs: 7 * 24 * 3600,
         }
     }
 }
@@ -741,6 +766,16 @@ listen = "0.0.0.0:9100"
         let raw = sample().replace("local_domains = [\"yourdomain.com\"]", "local_domains = []");
         let err = AnyMailConfig::from_toml_str(&raw).expect_err("empty local domains");
         assert!(err.to_string().contains("local_domains"));
+    }
+
+    #[test]
+    fn rejects_lease_shorter_than_delivery_timeout() {
+        let raw = sample().replace(
+            "max_attempts = 8",
+            "delivery_timeout_secs = 600\nlease_secs = 300",
+        );
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("lease must exceed timeout");
+        assert!(err.to_string().contains("lease_secs"), "{err}");
     }
 
     #[test]

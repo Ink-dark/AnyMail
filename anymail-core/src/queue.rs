@@ -163,6 +163,16 @@ pub trait OutboundQueue: Send + Sync {
         limit: usize,
     ) -> impl Future<Output = Result<Vec<QueueItem>, QueueError>> + Send;
 
+    /// Claims with an explicit invisible lease. The default ignores the lease
+    /// so simple test doubles keep compiling; real stores override it.
+    fn claim_due_with_lease(
+        &self,
+        limit: usize,
+        _lease: Duration,
+    ) -> impl Future<Output = Result<Vec<QueueItem>, QueueError>> + Send {
+        self.claim_due(limit)
+    }
+
     /// Marks a message as delivered.
     ///
     /// Returns a [`DeadBatch`] when this is the last outstanding recipient of
@@ -173,6 +183,20 @@ pub trait OutboundQueue: Send + Sync {
         id: i64,
         receipt: &Receipt,
     ) -> impl Future<Output = Result<Option<DeadBatch>, QueueError>> + Send;
+
+    /// Like [`Self::mark_sent`] but queues the aggregated DSN in the same
+    /// transaction when this row completes a batch with dead recipients.
+    ///
+    /// The default implementation cannot be transactional (test doubles); the
+    /// SQLite store overrides it.
+    fn mark_sent_with_bounce(
+        &self,
+        id: i64,
+        receipt: &Receipt,
+        _bounce_from: Option<&str>,
+    ) -> impl Future<Output = Result<Option<DeadBatch>, QueueError>> + Send {
+        async move { self.mark_sent(id, receipt).await }
+    }
 
     /// Reschedules a message for a later attempt.
     fn mark_retry(
@@ -192,6 +216,17 @@ pub trait OutboundQueue: Send + Sync {
         id: i64,
         error: &str,
     ) -> impl Future<Output = Result<Option<DeadBatch>, QueueError>> + Send;
+
+    /// Transactional variant of [`Self::mark_dead`]; see
+    /// [`Self::mark_sent_with_bounce`].
+    fn mark_dead_with_bounce(
+        &self,
+        id: i64,
+        error: &str,
+        _bounce_from: Option<&str>,
+    ) -> impl Future<Output = Result<Option<DeadBatch>, QueueError>> + Send {
+        async move { self.mark_dead(id, error).await }
+    }
 
     /// Current queue counters.
     fn stats(&self) -> impl Future<Output = Result<QueueStats, QueueError>> + Send;
@@ -517,38 +552,23 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
         &self.counters
     }
 
-    /// Enqueues the single aggregated DSN for a finished batch.
-    async fn queue_bounce(&self, queue_id: i64, dead: DeadBatch) {
-        let Some(bounce) = build_dsn(
-            &dead.from,
-            &dead.recipients,
-            &dead.diagnostic,
-            self.cfg.bounce_from.as_deref(),
-        ) else {
-            return;
-        };
-        match self
-            .queue
-            .enqueue_raw(&bounce.from, &bounce.to, &bounce.data)
-            .await
-        {
-            Ok(bounce_id) => tracing::info!(
-                queue_id,
-                recipients = dead.recipients.len(),
-                bounce_id,
-                "queued delivery status notification"
-            ),
-            Err(err) => tracing::error!(
-                queue_id,
-                error = %err,
-                "failed to queue bounce"
-            ),
-        }
+    /// Logs an aggregated DSN that the store queued inside the same
+    /// transaction as the terminal status update.
+    fn log_bounce(&self, queue_id: i64, dead: &DeadBatch) {
+        tracing::info!(
+            queue_id,
+            recipients = dead.recipients.len(),
+            "queued delivery status notification"
+        );
     }
 
     /// Claims and processes one batch of due messages.
     pub async fn run_once(&self) -> Result<BatchOutcome, QueueError> {
-        let items = self.queue.claim_due(self.cfg.batch_size).await?;
+        let lease = Duration::from_secs(self.cfg.lease_secs);
+        let items = self
+            .queue
+            .claim_due_with_lease(self.cfg.batch_size, lease)
+            .await?;
         let mut outcome = BatchOutcome {
             claimed: items.len(),
             ..BatchOutcome::default()
@@ -557,24 +577,30 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
             .claimed
             .fetch_add(items.len() as u64, Ordering::Relaxed);
 
+        let timeout = Duration::from_secs(self.cfg.delivery_timeout_secs);
         for item in items {
             let id = item.id;
-            match self.sender.deliver(&item).await {
-                Ok(receipt) => {
+            let attempts = item.attempts.max(1);
+            let delivery = tokio::time::timeout(timeout, self.sender.deliver(&item)).await;
+            match delivery {
+                Ok(Ok(receipt)) => {
                     tracing::info!(
                         queue_id = id,
                         backend = receipt.backend,
                         message_id = receipt.message_id.as_deref().unwrap_or(""),
                         "delivered"
                     );
-                    if let Some(dead) = self.queue.mark_sent(id, &receipt).await? {
-                        self.queue_bounce(id, dead).await;
+                    if let Some(dead) = self
+                        .queue
+                        .mark_sent_with_bounce(id, &receipt, self.cfg.bounce_from.as_deref())
+                        .await?
+                    {
+                        self.log_bounce(id, &dead);
                     }
                     self.counters.delivered.fetch_add(1, Ordering::Relaxed);
                     outcome.delivered += 1;
                 }
-                Err(err) => {
-                    let attempts = item.attempts.max(1);
+                Ok(Err(err)) => {
                     match failure_action(attempts, err.is_retryable(), &self.cfg) {
                         FailureAction::Retry(delay) => {
                             tracing::warn!(
@@ -599,8 +625,58 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
                             // Storage returns a batch only for the last
                             // terminal recipient, so a multi-recipient
                             // submission yields exactly one DSN.
-                            if let Some(dead) = self.queue.mark_dead(id, &diagnostic).await? {
-                                self.queue_bounce(id, dead).await;
+                            if let Some(dead) = self
+                                .queue
+                                .mark_dead_with_bounce(
+                                    id,
+                                    &diagnostic,
+                                    self.cfg.bounce_from.as_deref(),
+                                )
+                                .await?
+                            {
+                                self.log_bounce(id, &dead);
+                            }
+                            self.counters.dead.fetch_add(1, Ordering::Relaxed);
+                            outcome.dead += 1;
+                        }
+                    }
+                }
+                Err(_) => {
+                    // The attempt exceeded the configured budget. Treat it as
+                    // a retryable failure; the lease is longer than the
+                    // timeout, so no other worker can claim the row meanwhile.
+                    let message = format!(
+                        "delivery attempt timed out after {}s",
+                        self.cfg.delivery_timeout_secs
+                    );
+                    match failure_action(attempts, true, &self.cfg) {
+                        FailureAction::Retry(delay) => {
+                            tracing::warn!(
+                                queue_id = id,
+                                attempt = attempts,
+                                delay_secs = delay.as_secs(),
+                                "delivery attempt timed out, will retry"
+                            );
+                            self.queue.mark_retry(id, delay, &message).await?;
+                            self.counters.retried.fetch_add(1, Ordering::Relaxed);
+                            outcome.retried += 1;
+                        }
+                        FailureAction::Dead => {
+                            tracing::error!(
+                                queue_id = id,
+                                attempt = attempts,
+                                "delivery attempt timed out permanently"
+                            );
+                            if let Some(dead) = self
+                                .queue
+                                .mark_dead_with_bounce(
+                                    id,
+                                    &message,
+                                    self.cfg.bounce_from.as_deref(),
+                                )
+                                .await?
+                            {
+                                self.log_bounce(id, &dead);
                             }
                             self.counters.dead.fetch_add(1, Ordering::Relaxed);
                             outcome.dead += 1;
@@ -649,6 +725,9 @@ mod tests {
             poll_interval_secs: 1,
             batch_size: 4,
             bounce_from: None,
+            delivery_timeout_secs: 5,
+            lease_secs: 30,
+            dead_retention_secs: 0,
         }
     }
 

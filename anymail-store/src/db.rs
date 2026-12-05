@@ -5,13 +5,12 @@
 //! to `spawn_blocking` so the runtime is never blocked on disk I/O.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anymail_core::queue::{
-    decode_payload, encode_payload, DeadBatch, OutboundQueue, QueueError, QueueItem, QueuePayload,
-    QueueStats, QueueStatus,
+    build_dsn, decode_payload, encode_payload, DeadBatch, OutboundQueue, QueueError, QueueItem,
+    QueuePayload, QueueStats, QueueStatus,
 };
 use anymail_core::{Mail, Receipt};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -23,8 +22,57 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Distinguishes batches created within the same second.
-static BATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// Batch ids must be unique across processes and restarts: they are part of
+/// the sidecar idempotency key and of the per-batch DSN aggregation.
+fn new_batch_id(ts: i64) -> String {
+    format!("b{ts}-{}", uuid::Uuid::new_v4().simple())
+}
+
+/// Inserts the aggregated DSN rows for `dead` inside the caller's
+/// transaction, so a crash can never separate the terminal status update from
+/// the bounce that notifies the sender.
+fn enqueue_bounce_tx(
+    tx: &rusqlite::Transaction<'_>,
+    dead: &DeadBatch,
+    bounce_from: Option<&str>,
+    ts: i64,
+) -> StoreResult<Option<String>> {
+    let Some(bounce) = build_dsn(&dead.from, &dead.recipients, &dead.diagnostic, bounce_from)
+    else {
+        return Ok(None);
+    };
+    let batch_id = new_batch_id(ts);
+    let blob_id = {
+        tx.execute(
+            "INSERT INTO queue_blobs (data, created_at) VALUES (?1, ?2)",
+            params![bounce.data, ts],
+        )?;
+        tx.last_insert_rowid()
+    };
+    for recipient in &bounce.to {
+        let payload = QueuePayload::Raw {
+            from: bounce.from.clone(),
+            to: vec![recipient.clone()],
+            data: Vec::new(),
+        };
+        let envelope = serde_json::to_string(&encode_payload(&payload))?;
+        tx.execute(
+            "INSERT INTO outbound_queue
+                 (envelope, status, attempts, next_attempt_at, created_at, updated_at,
+                  batch_id, blob_id, envelope_from, recipient)
+             VALUES (?1, 'pending', 0, ?2, ?2, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                envelope,
+                ts,
+                batch_id,
+                blob_id,
+                bounce.from.as_str(),
+                recipient.as_str()
+            ],
+        )?;
+    }
+    Ok(Some(batch_id))
+}
 
 /// Case-insensitive membership test for a space-separated IMAP flag list.
 fn has_flag(flags: &str, wanted: &str) -> bool {
@@ -251,7 +299,7 @@ impl Database {
     ) -> Result<i64, QueueError> {
         self.blocking(move |conn| {
             let ts = now();
-            let batch_id = format!("b{ts}-{}", BATCH_COUNTER.fetch_add(1, Ordering::Relaxed));
+            let batch_id = new_batch_id(ts);
             let tx = conn.transaction()?;
             let blob_id = match blob {
                 Some(data) => {
@@ -887,62 +935,17 @@ impl OutboundQueue for Database {
     }
 
     async fn claim_due(&self, limit: usize) -> Result<Vec<QueueItem>, QueueError> {
-        self.blocking(move |conn| {
-            let ts = now();
-            // Invisible lease: a crashed worker's messages become due again
-            // after LEASE seconds instead of being stuck forever.
-            const LEASE_SECS: i64 = 300;
-            let tx = conn.transaction()?;
-            let mut stmt = tx.prepare(
-                "SELECT id, envelope, attempts, blob_id, batch_id FROM outbound_queue
-                 WHERE status = 'pending' AND next_attempt_at <= ?1
-                 ORDER BY next_attempt_at ASC LIMIT ?2",
-            )?;
-            let rows = stmt
-                .query_map(params![ts, limit as i64], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, Option<i64>>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            drop(stmt);
+        // 300s keeps the historical default for callers that do not care.
+        self.claim_due_lease(limit, 300).await
+    }
 
-            let mut items = Vec::with_capacity(rows.len());
-            for (id, envelope, attempts, blob_id, batch_id) in rows {
-                tx.execute(
-                    "UPDATE outbound_queue
-                     SET attempts = attempts + 1, next_attempt_at = ?2, updated_at = ?3
-                     WHERE id = ?1",
-                    params![id, ts + LEASE_SECS, ts],
-                )?;
-                let value: serde_json::Value = serde_json::from_str(&envelope)?;
-                let mut payload =
-                    decode_payload(&value).map_err(|e| StoreError::Other(e.to_string()))?;
-                if let Some(blob_id) = blob_id {
-                    let data: Vec<u8> = tx.query_row(
-                        "SELECT data FROM queue_blobs WHERE id = ?1",
-                        params![blob_id],
-                        |r| r.get(0),
-                    )?;
-                    if let QueuePayload::Raw { data: bytes, .. } = &mut payload {
-                        *bytes = data;
-                    }
-                }
-                items.push(QueueItem {
-                    id,
-                    payload,
-                    attempts: attempts.max(0) as u32 + 1,
-                    batch_id,
-                });
-            }
-            tx.commit()?;
-            Ok(items)
-        })
-        .await
+    async fn claim_due_with_lease(
+        &self,
+        limit: usize,
+        lease: Duration,
+    ) -> Result<Vec<QueueItem>, QueueError> {
+        self.claim_due_lease(limit, lease.as_secs().max(1) as i64)
+            .await
     }
 
     async fn mark_sent(&self, id: i64, receipt: &Receipt) -> Result<Option<DeadBatch>, QueueError> {
@@ -962,6 +965,38 @@ impl OutboundQueue for Database {
                 params![id, receipt, now()],
             )?;
             let dead = finish_queue_row(&tx, id, false)?;
+            tx.commit()?;
+            Ok(dead)
+        })
+        .await
+    }
+
+    async fn mark_sent_with_bounce(
+        &self,
+        id: i64,
+        receipt: &Receipt,
+        bounce_from: Option<&str>,
+    ) -> Result<Option<DeadBatch>, QueueError> {
+        let receipt = serde_json::json!({
+            "backend": receipt.backend,
+            "message_id": receipt.message_id,
+            "request_id": receipt.request_id,
+            "env_id": receipt.env_id,
+        })
+        .to_string();
+        let bounce_from = bounce_from.map(str::to_owned);
+        self.blocking(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE outbound_queue
+                 SET status = 'sent', receipt = ?2, last_error = NULL, updated_at = ?3
+                 WHERE id = ?1",
+                params![id, receipt, now()],
+            )?;
+            let dead = finish_queue_row(&tx, id, false)?;
+            if let Some(ref batch) = dead {
+                enqueue_bounce_tx(&tx, batch, bounce_from.as_deref(), now())?;
+            }
             tx.commit()?;
             Ok(dead)
         })
@@ -1000,6 +1035,32 @@ impl OutboundQueue for Database {
         .await
     }
 
+    async fn mark_dead_with_bounce(
+        &self,
+        id: i64,
+        error: &str,
+        bounce_from: Option<&str>,
+    ) -> Result<Option<DeadBatch>, QueueError> {
+        let error = error.to_owned();
+        let bounce_from = bounce_from.map(str::to_owned);
+        self.blocking(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE outbound_queue
+                 SET status = 'dead', last_error = ?2, updated_at = ?3
+                 WHERE id = ?1",
+                params![id, error, now()],
+            )?;
+            let dead = finish_queue_row(&tx, id, true)?;
+            if let Some(ref batch) = dead {
+                enqueue_bounce_tx(&tx, batch, bounce_from.as_deref(), now())?;
+            }
+            tx.commit()?;
+            Ok(dead)
+        })
+        .await
+    }
+
     async fn stats(&self) -> Result<QueueStats, QueueError> {
         self.blocking(|conn| {
             let mut stmt =
@@ -1024,6 +1085,71 @@ impl OutboundQueue for Database {
 }
 
 impl Database {
+    /// Claims due rows, hiding them for `lease_secs`.
+    ///
+    /// The invisible lease lets a crashed worker's rows become due again
+    /// without letting a second worker steal a still-running attempt. Callers
+    /// must keep their own delivery timeout strictly below the lease.
+    pub async fn claim_due_lease(
+        &self,
+        limit: usize,
+        lease_secs: i64,
+    ) -> Result<Vec<QueueItem>, QueueError> {
+        self.blocking(move |conn| {
+            let ts = now();
+            let tx = conn.transaction()?;
+            let mut stmt = tx.prepare(
+                "SELECT id, envelope, attempts, blob_id, batch_id FROM outbound_queue
+                 WHERE status = 'pending' AND next_attempt_at <= ?1
+                 ORDER BY next_attempt_at ASC LIMIT ?2",
+            )?;
+            let rows = stmt
+                .query_map(params![ts, limit as i64], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            let mut items = Vec::with_capacity(rows.len());
+            for (id, envelope, attempts, blob_id, batch_id) in rows {
+                tx.execute(
+                    "UPDATE outbound_queue
+                     SET attempts = attempts + 1, next_attempt_at = ?2, updated_at = ?3
+                     WHERE id = ?1",
+                    params![id, ts + lease_secs, ts],
+                )?;
+                let value: serde_json::Value = serde_json::from_str(&envelope)?;
+                let mut payload =
+                    decode_payload(&value).map_err(|e| StoreError::Other(e.to_string()))?;
+                if let Some(blob_id) = blob_id {
+                    let data: Vec<u8> = tx.query_row(
+                        "SELECT data FROM queue_blobs WHERE id = ?1",
+                        params![blob_id],
+                        |r| r.get(0),
+                    )?;
+                    if let QueuePayload::Raw { data: bytes, .. } = &mut payload {
+                        *bytes = data;
+                    }
+                }
+                items.push(QueueItem {
+                    id,
+                    payload,
+                    attempts: attempts.max(0) as u32 + 1,
+                    batch_id,
+                });
+            }
+            tx.commit()?;
+            Ok(items)
+        })
+        .await
+    }
+
     /// Age in seconds of the oldest message still waiting for delivery.
     ///
     /// `None` when the queue has no pending rows. Used by `/status/summary`;
@@ -1084,6 +1210,20 @@ impl Database {
     pub async fn purge_dead(&self) -> StoreResult<usize> {
         self.blocking(|conn| {
             let removed = conn.execute("DELETE FROM outbound_queue WHERE status = 'dead'", [])?;
+            Ok(removed)
+        })
+        .await
+        .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
+    /// Deletes dead rows last touched longer than `retention` ago.
+    pub async fn purge_dead_older_than(&self, retention: Duration) -> StoreResult<usize> {
+        let cutoff = now() - retention.as_secs() as i64;
+        self.blocking(move |conn| {
+            let removed = conn.execute(
+                "DELETE FROM outbound_queue WHERE status = 'dead' AND updated_at < ?1",
+                params![cutoff],
+            )?;
             Ok(removed)
         })
         .await
@@ -1580,5 +1720,85 @@ mod tests {
         // Purge removes the remaining dead row.
         assert_eq!(db.purge_dead().await.unwrap(), 1);
         assert_eq!(db.purge_dead().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn batch_ids_are_unique_across_enqueues() {
+        let db = db();
+        db.enqueue(sample_mail()).await.unwrap();
+        db.enqueue(sample_mail()).await.unwrap();
+        let batch_ids: Vec<String> = {
+            let conn = db.lock();
+            let mut stmt = conn
+                .prepare("SELECT batch_id FROM outbound_queue ORDER BY id")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        assert_eq!(batch_ids.len(), 2);
+        assert_ne!(batch_ids[0], batch_ids[1]);
+        assert!(batch_ids.iter().all(|id| id.starts_with('b')));
+    }
+
+    #[tokio::test]
+    async fn dead_status_and_bounce_commit_together() {
+        let db = db();
+        let id = db.enqueue(sample_mail()).await.unwrap();
+        assert_eq!(db.claim_due(10).await.unwrap().len(), 1);
+
+        let dead = db
+            .mark_dead_with_bounce(id, "permanent", None)
+            .await
+            .unwrap()
+            .expect("last recipient yields a batch");
+        assert_eq!(dead.recipients, vec!["them@remote.org".to_string()]);
+
+        // The dead row and the DSN row are both visible: they committed in
+        // the same transaction.
+        let stats = db.stats().await.unwrap();
+        assert_eq!(stats.dead, 1);
+        assert_eq!(stats.pending, 1);
+
+        let bounce = db.claim_due(10).await.unwrap();
+        assert_eq!(bounce.len(), 1);
+        match &bounce[0].payload {
+            QueuePayload::Raw { from, to, data } => {
+                assert!(from.starts_with("MAILER-DAEMON@"), "{from}");
+                assert_eq!(to, &vec!["you@example.com".to_string()]);
+                assert!(!data.is_empty(), "DSN body must be stored");
+            }
+            other => panic!("expected raw DSN, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn dead_rows_expire_after_retention() {
+        let db = db();
+        let old = db.enqueue(sample_mail()).await.unwrap();
+        db.claim_due(10).await.unwrap();
+        db.mark_dead(old, "permanent").await.unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE outbound_queue SET updated_at = ?2 WHERE id = ?1",
+                params![old, now() - 7200],
+            )
+            .unwrap();
+        }
+
+        let fresh = db.enqueue(sample_mail()).await.unwrap();
+        db.claim_due(10).await.unwrap();
+        db.mark_dead(fresh, "permanent").await.unwrap();
+
+        // Only the row older than the retention window is removed.
+        assert_eq!(
+            db.purge_dead_older_than(Duration::from_secs(3600))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(db.stats().await.unwrap().dead, 1);
     }
 }

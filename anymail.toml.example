@@ -73,6 +73,12 @@ backoff_base_secs = 60
 backoff_max_secs = 43200
 poll_interval_secs = 10
 batch_size = 16
+# 单次投递尝试上限；超时按可重试失败处理，避免 worker 永久阻塞
+delivery_timeout_secs = 300
+# 队列行租约必须大于 delivery_timeout_secs，防止慢投递被第二个 worker 重复领取
+lease_secs = 600
+# dead 队列行保留期；0 表示永久保留（仍可手动 /_ops/queue/purge）
+dead_retention_secs = 604800
 # 退信（DSN）信封发件人；留空则使用 MAILER-DAEMON@<helo_domain>
 # bounce_from = "MAILER-DAEMON@yourdomain.com"
 
