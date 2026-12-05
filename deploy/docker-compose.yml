@@ -1,0 +1,37 @@
+services:
+  anymail:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    command: ["--config", "/etc/anymail/anymail.toml", "serve"]
+    environment:
+      RUST_LOG: anymail=info
+    ports:
+      - "25:25"
+      - "587:587"
+      - "143:143"
+      - "993:993"
+      - "127.0.0.1:9100:9100"
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data/maildir:/var/mail/anymail
+      - ./data/lib:/var/lib/anymail
+      - ./data/log:/var/log/anymail
+      - ./anymail.toml:/etc/anymail/anymail.toml:ro
+      - ./tls:/etc/anymail/tls:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+  prometheus:
+    image: prom/prometheus:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:9090:9090"
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"

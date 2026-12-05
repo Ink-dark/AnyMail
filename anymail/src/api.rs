@@ -25,9 +25,10 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
+use crate::audit;
 use crate::http::{
     authorize, json_response, new_trace_id, session_cookie, with_trace_header, ApiError, ApiState,
-    EventSlot, SESSION_COOKIE,
+    AuthMethod, EventSlot, Principal, SESSION_COOKIE,
 };
 
 /// Routes served by the API listener.
@@ -38,6 +39,10 @@ pub fn router(state: ApiState) -> Router {
         .route("/api/v1/outbound/{batch_id}", get(outbound_status))
         .route("/api/v1/events", get(events))
         .route("/api/v1/session", post(login).delete(logout))
+        .route("/_ops/metrics", get(ops_metrics))
+        .route("/_ops/config", get(ops_config))
+        .route("/_ops/queue/retry", post(ops_queue_retry))
+        .route("/_ops/queue/purge", post(ops_queue_purge))
         .with_state(state)
         .layer(axum::middleware::from_fn_with_state(
             guard_state,
@@ -162,6 +167,13 @@ async fn send_message(
             ApiError::internal("enqueued message has no batch id").with_trace(&trace_id)
         })?;
 
+    audit::record(
+        "mail.send",
+        principal.account.as_deref().unwrap_or("api-token"),
+        &trace_id,
+        "queued",
+        json!({ "batch_id": batch_id, "recipients": upload.to.len() }),
+    );
     let location = format!("/api/v1/outbound/{batch_id}");
     let payload = json!({
         "batch_id": batch_id,
@@ -331,6 +343,13 @@ async fn login(State(state): State<ApiState>, request: Request) -> Result<Respon
                 ApiError::internal("could not verify credentials").with_trace(&trace_id)
             })?;
     if !valid {
+        audit::record(
+            "auth.login",
+            &account,
+            &trace_id,
+            "denied",
+            json!({ "reason": "invalid_credentials" }),
+        );
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "invalid_credentials",
@@ -342,6 +361,7 @@ async fn login(State(state): State<ApiState>, request: Request) -> Result<Respon
     let Some((token, csrf)) = state.sessions.create(&account) else {
         return Err(ApiError::unavailable("session capacity exhausted").with_trace(&trace_id));
     };
+    audit::record("auth.login", &account, &trace_id, "success", json!({}));
     let ttl = state.config.session_ttl_secs;
     let mut cookie =
         format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl}");
@@ -372,9 +392,13 @@ async fn login(State(state): State<ApiState>, request: Request) -> Result<Respon
 /// `DELETE /api/v1/session` — invalidates the current session cookie.
 async fn logout(State(state): State<ApiState>, headers: HeaderMap) -> Result<Response, ApiError> {
     let trace_id = new_trace_id();
+    let actor = session_cookie(&headers)
+        .and_then(|token| state.sessions.validate(&token).map(|(account, _)| account))
+        .unwrap_or_else(|| "unknown".into());
     if let Some(token) = session_cookie(&headers) {
         state.sessions.remove(&token);
     }
+    audit::record("auth.logout", &actor, &trace_id, "success", json!({}));
     let mut response = json_response(
         StatusCode::OK,
         &json!({ "status": "logged_out", "trace_id": trace_id }),
@@ -453,6 +477,228 @@ async fn events(State(state): State<ApiState>, headers: HeaderMap) -> Result<Res
         .headers_mut()
         .insert("x-accel-buffering", header::HeaderValue::from_static("no"));
     Ok(with_trace_header(response, &trace_id))
+}
+
+/// Operator endpoints must never be reachable with an ambient cookie; a
+/// stolen session must not gain queue-control rights.
+fn require_operator(principal: &Principal) -> Result<(), ApiError> {
+    if principal.method != AuthMethod::Bearer {
+        return Err(ApiError::forbidden(
+            "operation endpoints require a bearer token, not a browser session",
+        )
+        .with_trace(&principal.trace_id));
+    }
+    Ok(())
+}
+
+/// `GET /_ops/metrics` — same registry as `/metrics`, behind operator auth.
+async fn ops_metrics(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let principal = authorize(&state, &headers, &Method::GET, "ops:read")?;
+    require_operator(&principal)?;
+    let Some(metrics) = &state.metrics else {
+        return Err(
+            ApiError::unavailable("metrics are not attached").with_trace(&principal.trace_id)
+        );
+    };
+    if let Ok(stats) = state.db.stats().await {
+        if let Some(worker) = &state.worker {
+            metrics.refresh(stats, worker.counters());
+        }
+    }
+    let body = metrics.encode().map_err(|err| {
+        tracing::error!(error = %err, "encoding metrics failed");
+        ApiError::internal("could not encode metrics").with_trace(&principal.trace_id)
+    })?;
+    audit::record(
+        "ops.metrics",
+        principal.account.as_deref().unwrap_or("api-token"),
+        &principal.trace_id,
+        "success",
+        json!({}),
+    );
+    Ok(with_trace_header(
+        (
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            body,
+        )
+            .into_response(),
+        &principal.trace_id,
+    ))
+}
+
+/// `GET /_ops/config` — effective configuration with every secret omitted.
+async fn ops_config(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let principal = authorize(&state, &headers, &Method::GET, "ops:read")?;
+    require_operator(&principal)?;
+    let cfg = &state.app_config;
+    let body = json!({
+        "backend": anymail_send::BACKEND_NAME,
+        "server": {
+            "listen": cfg.server.listen,
+            "helo_domain": cfg.server.helo_domain,
+        },
+        "smtp": {
+            "local_domains": cfg.smtp.local_domains,
+            "max_message_size": cfg.smtp.max_message_size,
+            "greylist": cfg.smtp.greylist,
+            "tls_enabled": cfg.smtp.tls_enabled(),
+            "max_connections": cfg.smtp.max_connections,
+            "max_connections_per_ip": cfg.smtp.max_connections_per_ip,
+        },
+        "submission": { "listen": cfg.submission.listen },
+        "imap": {
+            "listen": cfg.imap.listen,
+            "imaps_listen": cfg.imap.imaps_listen,
+            "max_connections": cfg.imap.max_connections,
+        },
+        "queue": {
+            "max_attempts": cfg.queue.max_attempts,
+            "backoff_base_secs": cfg.queue.backoff_base_secs,
+            "backoff_max_secs": cfg.queue.backoff_max_secs,
+            "delivery_timeout_secs": cfg.queue.delivery_timeout_secs,
+            "lease_secs": cfg.queue.lease_secs,
+            "dead_retention_secs": cfg.queue.dead_retention_secs,
+        },
+        "store": {
+            "maildir": cfg.store.maildir,
+            "db_path": cfg.store.db_path,
+            "attachment_store": cfg.store.attachment_store,
+        },
+        "api": {
+            "listen": cfg.api.listen,
+            "enabled": cfg.api.enabled(),
+            "token_count": cfg.api.tokens.len(),
+            "cors_origins": cfg.api.cors_origins,
+            "session_ttl_secs": cfg.api.session_ttl_secs,
+            "max_event_connections": cfg.api.max_event_connections,
+        },
+        "trace_id": principal.trace_id,
+    });
+    audit::record(
+        "ops.config",
+        principal.account.as_deref().unwrap_or("api-token"),
+        &principal.trace_id,
+        "success",
+        json!({}),
+    );
+    Ok(with_trace_header(
+        json_response(StatusCode::OK, &body),
+        &principal.trace_id,
+    ))
+}
+
+/// `POST /_ops/queue/retry` — re-arms every dead recipient of one batch.
+async fn ops_queue_retry(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let principal = authorize(&state, &headers, &Method::POST, "ops:write")?;
+    require_operator(&principal)?;
+    let trace_id = principal.trace_id.clone();
+    let value = read_json_body(request, 4 * 1024, &trace_id).await?;
+    let batch_id = value
+        .get("batch_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if batch_id.is_empty()
+        || batch_id.len() > 64
+        || !batch_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(ApiError::bad_request("batch_id is required").with_trace(&trace_id));
+    }
+    if state
+        .db
+        .outbound_batch(batch_id)
+        .map_err(|err| {
+            tracing::error!(error = %err, "reading batch for retry failed");
+            ApiError::internal("could not read the batch").with_trace(&trace_id)
+        })?
+        .is_none()
+    {
+        return Err(ApiError::not_found("unknown batch id").with_trace(&trace_id));
+    }
+    let retried = state.db.retry_batch(batch_id).map_err(|err| {
+        tracing::error!(error = %err, "re-arming batch failed");
+        ApiError::internal("could not re-arm the batch").with_trace(&trace_id)
+    })?;
+    audit::record(
+        "ops.queue.retry",
+        principal.account.as_deref().unwrap_or("api-token"),
+        &trace_id,
+        "success",
+        json!({ "batch_id": batch_id, "retried": retried }),
+    );
+    Ok(with_trace_header(
+        json_response(
+            StatusCode::OK,
+            &json!({ "batch_id": batch_id, "retried": retried, "trace_id": trace_id }),
+        ),
+        &trace_id,
+    ))
+}
+
+/// `POST /_ops/queue/purge` — deletes dead queue rows older than
+/// `older_than_secs` (default 0, i.e. all dead rows).
+async fn ops_queue_purge(
+    State(state): State<ApiState>,
+    headers: HeaderMap,
+    request: Request,
+) -> Result<Response, ApiError> {
+    let principal = authorize(&state, &headers, &Method::POST, "ops:write")?;
+    require_operator(&principal)?;
+    let trace_id = principal.trace_id.clone();
+    let value = read_json_body(request, 4 * 1024, &trace_id).await?;
+    let older_than = value
+        .get("older_than_secs")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .min(365 * 24 * 3600);
+    let purged = state
+        .db
+        .purge_dead(Duration::from_secs(older_than))
+        .map_err(|err| {
+            tracing::error!(error = %err, "purging dead queue rows failed");
+            ApiError::internal("could not purge the queue").with_trace(&trace_id)
+        })?;
+    audit::record(
+        "ops.queue.purge",
+        principal.account.as_deref().unwrap_or("api-token"),
+        &trace_id,
+        "success",
+        json!({ "older_than_secs": older_than, "purged": purged }),
+    );
+    Ok(with_trace_header(
+        json_response(
+            StatusCode::OK,
+            &json!({ "purged": purged, "older_than_secs": older_than, "trace_id": trace_id }),
+        ),
+        &trace_id,
+    ))
+}
+
+async fn read_json_body(request: Request, limit: usize, trace_id: &str) -> Result<Value, ApiError> {
+    let body = axum::body::to_bytes(request.into_body(), limit)
+        .await
+        .map_err(|_| {
+            ApiError::too_large(format!("request body exceeds {limit} bytes")).with_trace(trace_id)
+        })?;
+    if body.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(&body)
+        .map_err(|_| ApiError::bad_request("body must be a JSON object").with_trace(trace_id))
 }
 
 fn optional_idempotency_key(
@@ -1089,6 +1335,8 @@ mod tests {
                         "mail:send".into(),
                         "outbound:read".into(),
                         "events:read".into(),
+                        "ops:read".into(),
+                        "ops:write".into(),
                     ],
                     rate_limit_per_minute: 1000,
                 }],
@@ -1798,5 +2046,145 @@ mod tests {
         );
         assert_eq!(response.headers().get("x-frame-options").unwrap(), "DENY");
         assert!(response.headers().get("content-security-policy").is_some());
+    }
+
+    fn ops_request(method: &str, uri: &str, body: Option<Value>) -> HttpRequest<Body> {
+        let mut builder = HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {TOKEN}"));
+        let body = match body {
+            Some(value) => {
+                builder = builder.header("content-type", "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        builder.body(body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ops_config_requires_bearer_and_never_leaks_tokens() {
+        let state = test_state();
+        seed_account(&state, "alice@example.com", "correct-horse");
+        let app_config = anymail_core::AnyMailConfig {
+            api: (*state.config).clone(),
+            ..Default::default()
+        };
+        let state = state.with_app_config(app_config);
+        let app = router(state);
+
+        let response = app
+            .clone()
+            .oneshot(ops_request("GET", "/_ops/config", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!body.contains(TOKEN), "token leaked: {body}");
+        assert!(body.contains("\"token_count\":1"), "{body}");
+        assert!(body.contains("\"backend\""), "{body}");
+
+        // A browser session is not allowed to reach operator endpoints.
+        let (_, cookie, _) = login(&app, "alice@example.com", "correct-horse").await;
+        let request = HttpRequest::builder()
+            .uri("/_ops/config")
+            .header("cookie", cookie.unwrap())
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn ops_retry_and_purge_manage_dead_batches() {
+        let state = test_state();
+        let app = router(state.clone());
+        let row = state
+            .db
+            .enqueue_raw(
+                "you@example.com",
+                &["a@remote.org".into()],
+                b"From: you@example.com\r\n\r\nbody\r\n",
+            )
+            .await
+            .unwrap();
+        let batch_id = state.db.batch_id_for_row(row).unwrap().unwrap();
+        state
+            .db
+            .claim_due(10, Duration::from_secs(60))
+            .await
+            .unwrap();
+        state.db.mark_dead(row, "550 no such user").await.unwrap();
+
+        let response = app
+            .clone()
+            .oneshot(ops_request(
+                "POST",
+                "/_ops/queue/retry",
+                Some(json!({ "batch_id": batch_id })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["retried"], 1);
+        assert_eq!(
+            state.db.outbound_batch(&batch_id).unwrap().unwrap().pending,
+            1
+        );
+
+        // Kill it again, then purge all dead rows.
+        state
+            .db
+            .claim_due(10, Duration::from_secs(60))
+            .await
+            .unwrap();
+        state.db.mark_dead(row, "550 again").await.unwrap();
+        let response = app
+            .oneshot(ops_request("POST", "/_ops/queue/purge", Some(json!({}))))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["purged"], 1);
+    }
+
+    #[tokio::test]
+    async fn ops_metrics_renders_the_registry() {
+        use crate::metrics::Metrics;
+        use anymail_core::{build_sender, AnyMailConfig, QueueWorker};
+
+        let state = test_state();
+        let mut config = AnyMailConfig::default();
+        config.send.direct.dkim_selector = None;
+        let sender = build_sender(&config).expect("sender");
+        let worker = Arc::new(QueueWorker::new(
+            Arc::clone(&state.db),
+            Arc::new(sender),
+            config.queue.clone(),
+        ));
+        let state = state.with_runtime(Metrics::new().unwrap(), worker);
+        let app = router(state);
+
+        let response = app
+            .oneshot(ops_request("GET", "/_ops/metrics", None))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body = String::from_utf8_lossy(&bytes);
+        assert!(body.contains("anymail_queue_pending"), "{body}");
     }
 }

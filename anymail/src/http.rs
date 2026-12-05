@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anymail_core::config::{ApiConfig, ApiTokenConfig};
+use anymail_core::config::{AnyMailConfig, ApiConfig, ApiTokenConfig};
+use anymail_core::QueueWorker;
 use anymail_smtp::InboundEvent;
 use anymail_store::Database;
 use axum::extract::{Request, State};
@@ -32,6 +33,11 @@ pub struct ApiState {
     pub active_events: Arc<AtomicUsize>,
     /// Server-side browser sessions.
     pub sessions: Arc<SessionStore>,
+    /// Full effective configuration, used by the redacted `/_ops/config`.
+    pub app_config: Arc<AnyMailConfig>,
+    /// Prometheus registry and queue worker, attached by `serve`.
+    pub metrics: Option<Arc<crate::metrics::Metrics>>,
+    pub worker: Option<Arc<QueueWorker<Database>>>,
 }
 
 impl ApiState {
@@ -46,12 +52,33 @@ impl ApiState {
             events: None,
             active_events: Arc::new(AtomicUsize::new(0)),
             sessions,
+            app_config: Arc::new(AnyMailConfig::default()),
+            metrics: None,
+            worker: None,
         }
     }
 
     /// Attaches the inbound event bus used by `/api/v1/events`.
     pub fn with_events(mut self, events: broadcast::Sender<InboundEvent>) -> Self {
         self.events = Some(events);
+        self
+    }
+
+    /// Exposes the effective configuration to `/_ops/config`.
+    pub fn with_app_config(mut self, config: AnyMailConfig) -> Self {
+        self.app_config = Arc::new(config);
+        self
+    }
+
+    /// Attaches metrics so `/_ops/metrics` can render the same registry as
+    /// the scrape endpoint.
+    pub fn with_runtime(
+        mut self,
+        metrics: Arc<crate::metrics::Metrics>,
+        worker: Arc<QueueWorker<Database>>,
+    ) -> Self {
+        self.metrics = Some(metrics);
+        self.worker = Some(worker);
         self
     }
 }

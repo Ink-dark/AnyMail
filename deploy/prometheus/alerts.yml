@@ -1,0 +1,47 @@
+groups:
+  - name: anymail
+    rules:
+      - alert: AnyMailDown
+        expr: up{job="anymail"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "AnyMail scrape target is down"
+          description: "Prometheus has failed to scrape AnyMail for 2 minutes."
+
+      - alert: AnyMailQueueBacklog
+        expr: anymail_queue_pending > 1000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Outbound queue backlog is growing"
+          description: "{{ $value }} messages are waiting for delivery."
+
+      - alert: AnyMailDeadLetters
+        expr: anymail_queue_dead > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Permanently failed messages in the queue"
+          description: "{{ $value }} dead rows; inspect logs and consider /_ops/queue/retry."
+
+      - alert: AnyMailDeliveryFailures
+        expr: increase(anymail_delivery_failures_total[10m]) > 10
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Elevated permanent delivery failures"
+          description: "{{ $value }} messages failed permanently in the last 10 minutes."
+
+      - alert: AnyMailConnectionRejections
+        expr: anymail_connection_rejections > 100
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Connection flood protection is active"
+          description: "{{ $value }} connections were rejected by per-IP limits."

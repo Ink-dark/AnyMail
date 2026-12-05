@@ -83,6 +83,14 @@ pub struct MailboxStatus {
     pub uidvalidity: i64,
 }
 
+/// Storage totals used by `/status/summary` and operational dashboards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreSummary {
+    pub messages: u64,
+    pub accounts: u64,
+    pub message_bytes: u64,
+}
+
 /// Per-recipient state of an outbound submission batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutboundRecipientStatus {
@@ -838,10 +846,19 @@ impl Database {
     pub fn purge_dead(&self, max_age: Duration) -> StoreResult<usize> {
         let conn = self.lock();
         let cutoff = now() - max_age.as_secs() as i64;
-        Ok(conn.execute(
+        let removed = conn.execute(
             "DELETE FROM outbound_queue WHERE status = 'dead' AND updated_at <= ?1",
             params![cutoff],
-        )?)
+        )?;
+        // Dead rows keep their raw blob for operator re-arming; once the row
+        // is gone the blob is unreachable and must be reclaimed.
+        conn.execute(
+            "DELETE FROM queue_blobs WHERE id NOT IN (
+                 SELECT DISTINCT blob_id FROM outbound_queue WHERE blob_id IS NOT NULL
+             )",
+            [],
+        )?;
+        Ok(removed)
     }
 
     /// Removes greylist entries older than `max_age` (housekeeping).
@@ -996,6 +1013,39 @@ impl Database {
             params![now()],
         )?)
     }
+
+    /// Message/account/byte totals for operational status.
+    pub fn summary(&self) -> StoreResult<StoreSummary> {
+        let conn = self.lock();
+        let (messages, message_bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM messages",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let accounts: i64 =
+            conn.query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))?;
+        Ok(StoreSummary {
+            messages: messages.max(0) as u64,
+            accounts: accounts.max(0) as u64,
+            message_bytes: message_bytes.max(0) as u64,
+        })
+    }
+
+    /// Re-arms every permanently failed row of one batch.
+    ///
+    /// Attempts are reset so the refreshed batch gets the full retry budget.
+    /// Returns the number of rows moved back to `pending`.
+    pub fn retry_batch(&self, batch_id: &str) -> StoreResult<usize> {
+        let conn = self.lock();
+        let ts = now();
+        Ok(conn.execute(
+            "UPDATE outbound_queue
+             SET status = 'pending', attempts = 0, next_attempt_at = ?2,
+                 last_error = NULL, updated_at = ?2
+             WHERE batch_id = ?1 AND status = 'dead'",
+            params![batch_id, ts],
+        )?)
+    }
 }
 
 /// Adds a column when the table does not already have it.
@@ -1052,7 +1102,17 @@ fn finish_queue_row(
             |row| row.get(0),
         )?;
         if remaining == 0 {
-            tx.execute("DELETE FROM queue_blobs WHERE id = ?1", params![blob_id])?;
+            // Keep the blob while a dead row exists so operators can re-arm
+            // the batch (`/_ops/queue/retry`). Purge removes it later.
+            let dead: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM outbound_queue
+                 WHERE blob_id = ?1 AND status = 'dead'",
+                params![blob_id],
+                |row| row.get(0),
+            )?;
+            if dead == 0 {
+                tx.execute("DELETE FROM queue_blobs WHERE id = ?1", params![blob_id])?;
+            }
         }
     }
 
@@ -1724,7 +1784,16 @@ mod tests {
             .lock()
             .query_row("SELECT COUNT(*) FROM queue_blobs", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(blobs, 0, "blob is removed once every row is terminal");
+        assert_eq!(
+            blobs, 1,
+            "blob is retained while dead rows can still be retried"
+        );
+        db.purge_dead(Duration::ZERO).unwrap();
+        let blobs: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM queue_blobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(blobs, 0, "purging dead rows reclaims the blob");
     }
 
     #[tokio::test]
@@ -1957,5 +2026,36 @@ mod tests {
         }
         assert!(db.idempotency_get("token-a", "key-2").unwrap().is_none());
         assert_eq!(db.purge_idempotency().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn summary_and_dead_batch_retry() {
+        let db = db();
+        db.insert_message(&sample_received()).unwrap();
+        let accounts_before = db.summary().unwrap().accounts;
+
+        let row = db.enqueue(sample_mail()).await.unwrap();
+        let batch_id = db.batch_id_for_row(row).unwrap().expect("batch");
+        assert_eq!(
+            db.claim_due(10, Duration::from_secs(300))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        db.mark_dead(row, "550").await.unwrap();
+
+        let summary = db.summary().unwrap();
+        assert_eq!(summary.messages, 1);
+        assert_eq!(summary.message_bytes, 10);
+        assert_eq!(summary.accounts, accounts_before);
+
+        assert_eq!(db.retry_batch(&batch_id).unwrap(), 1);
+        let status = db.outbound_batch(&batch_id).unwrap().unwrap();
+        assert_eq!(status.pending, 1);
+        assert_eq!(status.dead, 0);
+        assert_eq!(status.recipients[0].attempts, 0);
+        // Nothing dead left to re-arm.
+        assert_eq!(db.retry_batch(&batch_id).unwrap(), 0);
     }
 }

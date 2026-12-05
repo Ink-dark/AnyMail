@@ -28,6 +28,7 @@ struct AppState {
     db: Arc<Database>,
     worker: Arc<QueueWorker<Database>>,
     metrics: Arc<Metrics>,
+    started: std::time::Instant,
 }
 
 /// Starts every long-running component and blocks until shutdown.
@@ -212,6 +213,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
         db: Arc::clone(&db),
         worker: Arc::clone(&worker),
         metrics: Arc::clone(&metrics),
+        started: std::time::Instant::now(),
     };
     let http_listen = config.metrics.listen.clone();
     let http_stop = wait_stop(stop_rx.clone());
@@ -222,8 +224,10 @@ pub async fn run(config_path: &Path) -> Result<()> {
     // listener, so an empty `[api]` section cannot accidentally expose a
     // send endpoint.
     let api_task = if config.api.enabled() {
-        let api_state =
-            crate::api::state(Arc::clone(&db), config.api.clone()).with_events(event_tx.clone());
+        let api_state = crate::api::state(Arc::clone(&db), config.api.clone())
+            .with_events(event_tx.clone())
+            .with_app_config(config.clone())
+            .with_runtime(Arc::clone(&metrics), Arc::clone(&worker));
         let api_listen = config.api.listen.clone();
         Some(tokio::spawn(crate::api::serve_api(
             api_state,
@@ -345,6 +349,10 @@ where
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics))
+        .route("/status/live", get(status_live))
+        .route("/status/ready", get(status_ready))
+        .route("/status/startup", get(status_startup))
+        .route("/status/summary", get(status_summary))
         .with_state(state);
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
@@ -368,6 +376,93 @@ async fn healthz(State(state): State<AppState>) -> Response {
     }
 }
 
+/// Liveness: the process is running. Never touches the database, so a
+/// transient storage stall cannot restart a healthy process.
+async fn status_live() -> Response {
+    (StatusCode::OK, "ok").into_response()
+}
+
+/// Builds a JSON response without axum's optional `json` feature.
+fn json_response(status: StatusCode, value: serde_json::Value) -> Response {
+    let body = serde_json::to_vec(&value).unwrap_or_else(|_| b"{}".to_vec());
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+/// Readiness: traffic can be served, which requires a working database.
+async fn status_ready(State(state): State<AppState>) -> Response {
+    match state.db.stats().await {
+        Ok(stats) => json_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "ready": true,
+                "queue_pending": stats.pending,
+                "queue_dead": stats.dead,
+            }),
+        ),
+        Err(err) => json_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            serde_json::json!({ "ready": false, "error": err.to_string() }),
+        ),
+    }
+}
+
+/// Startup probe: reports how long this process has been up.
+async fn status_startup(State(state): State<AppState>) -> Response {
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "started": true,
+            "version": env!("CARGO_PKG_VERSION"),
+            "uptime_secs": state.started.elapsed().as_secs(),
+        }),
+    )
+}
+
+/// Human/machine readable overview for dashboards.
+async fn status_summary(State(state): State<AppState>) -> Response {
+    let queue = match state.db.stats().await {
+        Ok(stats) => serde_json::json!({
+            "pending": stats.pending,
+            "sent": stats.sent,
+            "dead": stats.dead,
+        }),
+        Err(err) => {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({ "error": err.to_string() }),
+            )
+        }
+    };
+    let store = match state.db.summary() {
+        Ok(summary) => serde_json::json!({
+            "messages": summary.messages,
+            "accounts": summary.accounts,
+            "message_bytes": summary.message_bytes,
+        }),
+        Err(err) => {
+            return json_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                serde_json::json!({ "error": err.to_string() }),
+            )
+        }
+    };
+    json_response(
+        StatusCode::OK,
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "backend": anymail_send::BACKEND_NAME,
+            "uptime_secs": state.started.elapsed().as_secs(),
+            "queue": queue,
+            "store": store,
+        }),
+    )
+}
+
 async fn metrics(State(state): State<AppState>) -> Response {
     if let Ok(stats) = state.db.stats().await {
         state.metrics.refresh(stats, state.worker.counters());
@@ -386,5 +481,58 @@ async fn metrics(State(state): State<AppState>) -> Response {
             format!("encoding metrics failed: {err}"),
         )
             .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anymail_core::{build_sender, AnyMailConfig, QueueWorker};
+
+    fn state() -> AppState {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let mut config = AnyMailConfig::default();
+        config.send.direct.dkim_selector = None;
+        let sender = build_sender(&config).expect("sender");
+        let worker = Arc::new(QueueWorker::new(
+            Arc::clone(&db),
+            Arc::new(sender),
+            config.queue.clone(),
+        ));
+        AppState {
+            db,
+            worker,
+            metrics: Metrics::new().unwrap(),
+            started: std::time::Instant::now(),
+        }
+    }
+
+    async fn body_of(response: Response) -> String {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn probes_report_liveness_readiness_and_summary() {
+        use axum::extract::State;
+
+        let state = state();
+        assert_eq!(status_live().await.status(), StatusCode::OK);
+
+        let response = status_ready(State(state.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body_of(response).await.contains("\"ready\":true"));
+
+        let response = status_startup(State(state.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(body_of(response).await.contains("\"started\":true"));
+
+        let response = status_summary(State(state)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_of(response).await;
+        assert!(body.contains("\"messages\":0"), "{body}");
+        assert!(body.contains("\"queue\""), "{body}");
     }
 }

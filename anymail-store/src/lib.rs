@@ -19,7 +19,7 @@ pub use attachments::{
 };
 pub use db::{
     Database, GreylistDecision, IdempotencyRecord, MailboxStatus, OutboundBatchStatus,
-    OutboundRecipientStatus, ReceivedMessage, StoredMessage, SCHEMA_VERSION,
+    OutboundRecipientStatus, ReceivedMessage, StoreSummary, StoredMessage, SCHEMA_VERSION,
 };
 pub use maildir::MaildirWriter;
 

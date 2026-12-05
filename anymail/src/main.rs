@@ -10,6 +10,7 @@
 //! * `verify` — integrity-check the database and referenced files.
 
 mod api;
+mod audit;
 mod http;
 mod metrics;
 mod serve;

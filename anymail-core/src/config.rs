@@ -27,7 +27,13 @@ pub struct AnyMailConfig {
 ///
 /// Kept in one place so configuration validation and the request handlers
 /// cannot drift apart.
-pub const API_SCOPES: &[&str] = &["mail:send", "outbound:read", "events:read"];
+pub const API_SCOPES: &[&str] = &[
+    "mail:send",
+    "outbound:read",
+    "events:read",
+    "ops:read",
+    "ops:write",
+];
 
 impl AnyMailConfig {
     /// Loads and validates configuration from a TOML file.
