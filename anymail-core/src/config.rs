@@ -29,8 +29,11 @@ pub struct AnyMailConfig {
 /// cannot drift apart.
 pub const API_SCOPES: &[&str] = &[
     "mail:send",
+    "mail:read",
     "outbound:read",
     "events:read",
+    "stats:read",
+    "account:manage",
     "ops:read",
     "ops:write",
 ];
@@ -190,6 +193,37 @@ impl AnyMailConfig {
                 return Err(ConfigError::Semantic(format!(
                     "[[api.tokens]] entry {index} rate_limit_per_minute must be > 0"
                 )));
+            }
+        }
+        if self.api.status_rate_limit_per_min == 0 {
+            return Err(ConfigError::Semantic(
+                "[api].status_rate_limit_per_min must be > 0".into(),
+            ));
+        }
+        for (index, token) in self.api.service_tokens.iter().enumerate() {
+            if token.token.trim().is_empty() {
+                return Err(ConfigError::Semantic(format!(
+                    "[[api.service_tokens]] entry {index} token must not be empty"
+                )));
+            }
+            if !token.account.contains('@') {
+                return Err(ConfigError::Semantic(format!(
+                    "[[api.service_tokens]] entry {index} account {:?} is not an email address",
+                    token.account
+                )));
+            }
+            if token.scopes.is_empty() {
+                return Err(ConfigError::Semantic(format!(
+                    "[[api.service_tokens]] entry {index} must grant at least one scope"
+                )));
+            }
+            for scope in &token.scopes {
+                if !API_SCOPES.contains(&scope.as_str()) {
+                    return Err(ConfigError::Semantic(format!(
+                        "[[api.service_tokens]] entry {index} has unknown scope {scope:?}; known scopes: {}",
+                        API_SCOPES.join(", ")
+                    )));
+                }
             }
         }
         if self
@@ -385,19 +419,23 @@ impl Default for DirectSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DirectMailSection {
-    pub region: String,
-    pub endpoint: Option<String>,
+    /// Relay endpoint, e.g. `http://127.0.0.1:8081/v1/send`.
+    pub service_url: String,
+    /// Bearer token; must match `RELAY_TOKEN` in the sidecar.
+    pub token: Option<String>,
     pub from_alias: Option<String>,
+    pub region: Option<String>,
     pub timeout_secs: u64,
 }
 
 impl Default for DirectMailSection {
     fn default() -> Self {
         Self {
-            region: "cn-hangzhou".into(),
-            endpoint: None,
+            service_url: "http://127.0.0.1:8081/v1/send".into(),
+            token: None,
             from_alias: Some("noreply".into()),
-            timeout_secs: 10,
+            region: None,
+            timeout_secs: 30,
         }
     }
 }
@@ -654,6 +692,26 @@ pub struct ApiConfig {
     pub secure_cookies: bool,
     /// Bearer tokens. With an empty list the API is disabled.
     pub tokens: Vec<ApiTokenConfig>,
+    /// Bearer token required by `/_ops/*`. When unset, `/_ops` only accepts
+    /// loopback peers.
+    pub admin_token: Option<String>,
+    /// Anonymous `/status/*` requests allowed per minute and source IP.
+    pub status_rate_limit_per_min: u32,
+    /// Read-only service accounts for the business API. Each token is bound
+    /// to one mailbox account so it can never read another account's mail.
+    pub service_tokens: Vec<ServiceTokenConfig>,
+}
+
+/// One read-only service account for the business API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceTokenConfig {
+    /// Bearer token presented by scripts / desktop clients.
+    pub token: String,
+    /// Mailbox account this token acts as.
+    pub account: String,
+    /// Granted scopes, e.g. `["mail:read"]`.
+    #[serde(default)]
+    pub scopes: Vec<String>,
 }
 
 impl Default for ApiConfig {
@@ -669,6 +727,9 @@ impl Default for ApiConfig {
             cors_origins: Vec::new(),
             secure_cookies: true,
             tokens: Vec::new(),
+            admin_token: None,
+            status_rate_limit_per_min: 10,
+            service_tokens: Vec::new(),
         }
     }
 }
@@ -676,7 +737,7 @@ impl Default for ApiConfig {
 impl ApiConfig {
     /// Whether the HTTP API should be started.
     pub fn enabled(&self) -> bool {
-        !self.tokens.is_empty()
+        !self.tokens.is_empty() || !self.service_tokens.is_empty() || self.admin_token.is_some()
     }
 }
 

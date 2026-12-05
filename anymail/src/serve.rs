@@ -229,8 +229,21 @@ pub async fn run(config_path: &Path) -> Result<()> {
             .with_app_config(config.clone())
             .with_runtime(Arc::clone(&metrics), Arc::clone(&worker));
         let api_listen = config.api.listen.clone();
-        Some(tokio::spawn(crate::api::serve_api(
-            api_state,
+        let read_state = crate::status_surface::HttpState::new(
+            Arc::clone(&db),
+            Arc::new(crate::status_surface::LiveWorker::new(
+                Arc::clone(&worker),
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            )),
+            Arc::clone(&metrics),
+            Arc::new(config.clone()),
+            crate::status_surface::SendProbe::from_config(&config),
+        );
+        let app = crate::api::router(api_state)
+            .merge(crate::read_api::api_router(Arc::clone(&read_state)))
+            .merge(crate::status_surface::status_router(read_state));
+        Some(tokio::spawn(crate::api::serve_router(
+            app,
             api_listen,
             wait_stop(stop_rx.clone()),
         )))

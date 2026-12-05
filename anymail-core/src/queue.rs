@@ -110,6 +110,9 @@ pub struct QueueItem {
     pub payload: QueuePayload,
     /// Attempts already made (0 on first try).
     pub attempts: u32,
+    /// Stable batch id shared by every recipient of one submission. Used as
+    /// the sidecar idempotency key so a retry cannot double-send.
+    pub batch_id: Option<String>,
 }
 
 /// Aggregate queue counters for `/metrics`.
@@ -452,18 +455,19 @@ pub struct BatchOutcome {
 /// Implemented for the compiled [`Sender`]; the trait exists so the retry
 /// state machine can be exercised end-to-end with a controllable transport.
 pub trait MailTransport: Send + Sync {
-    /// Attempts delivery once.
-    fn deliver(
-        &self,
-        payload: &QueuePayload,
-    ) -> impl Future<Output = Result<Receipt, SendError>> + Send;
+    /// Attempts delivery of one claimed queue item.
+    fn deliver(&self, item: &QueueItem) -> impl Future<Output = Result<Receipt, SendError>> + Send;
 }
 
 impl MailTransport for Sender {
-    async fn deliver(&self, payload: &QueuePayload) -> Result<Receipt, SendError> {
-        match payload {
-            QueuePayload::Mail(mail) => self.send(mail).await,
-            QueuePayload::Raw { from, to, data } => self.send_raw(from, to, data).await,
+    async fn deliver(&self, item: &QueueItem) -> Result<Receipt, SendError> {
+        let meta = anymail_send::SendMeta {
+            trace_id: item.batch_id.clone(),
+            idempotency_key: item.batch_id.clone(),
+        };
+        match &item.payload {
+            QueuePayload::Mail(mail) => self.send_with_meta(mail, &meta).await,
+            QueuePayload::Raw { from, to, data } => self.send_raw(from, to, data, &meta).await,
         }
     }
 }
@@ -580,7 +584,7 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
 
         for item in items {
             let id = item.id;
-            match tokio::time::timeout(timeout, self.sender.deliver(&item.payload)).await {
+            match tokio::time::timeout(timeout, self.sender.deliver(&item)).await {
                 Ok(Ok(receipt)) => {
                     tracing::info!(
                         queue_id = id,
@@ -666,7 +670,7 @@ mod tests {
     struct SlowTransport;
 
     impl MailTransport for SlowTransport {
-        async fn deliver(&self, _payload: &QueuePayload) -> Result<Receipt, SendError> {
+        async fn deliver(&self, _item: &QueueItem) -> Result<Receipt, SendError> {
             tokio::time::sleep(Duration::from_secs(30)).await;
             Ok(Receipt::default())
         }
@@ -902,7 +906,7 @@ mod tests {
     }
 
     impl MailTransport for FakeTransport {
-        async fn deliver(&self, _payload: &QueuePayload) -> Result<Receipt, SendError> {
+        async fn deliver(&self, _item: &QueueItem) -> Result<Receipt, SendError> {
             match self.steps.lock().unwrap().pop_front() {
                 Some(Step::Ok) | None => Ok(Receipt::default()),
                 Some(Step::Retryable) => Err(retryable_error()),
@@ -923,6 +927,7 @@ mod tests {
                 html: None,
             }),
             attempts,
+            batch_id: Some("batch-test".into()),
         }
     }
 

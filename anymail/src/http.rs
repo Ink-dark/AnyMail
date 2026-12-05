@@ -117,6 +117,11 @@ impl Drop for EventSlot {
 }
 
 /// Name of the browser session cookie.
+pub use crate::status_surface::{
+    ops_router, status_router, ClientIp, HttpState, LiveWorker, RateCheck, RateLimiter, SendProbe,
+    WorkerObservation,
+};
+
 pub const SESSION_COOKIE: &str = "anymail_session";
 
 /// How the request authenticated.

@@ -32,6 +32,8 @@ use crate::http::{
 };
 
 /// Routes served by the API listener.
+pub use crate::read_api::api_router;
+
 pub fn router(state: ApiState) -> Router {
     let guard_state = state.clone();
     Router::new()
@@ -55,11 +57,20 @@ pub async fn serve_api<S>(state: ApiState, listen: String, shutdown: S) -> anyho
 where
     S: std::future::Future<Output = ()> + Send + 'static,
 {
+    serve_router(router(state), listen, shutdown).await
+}
+
+/// Serves an already-composed router, so the read-only and status surfaces can
+/// share one listener with the send API.
+pub async fn serve_router<S>(app: Router, listen: String, shutdown: S) -> anyhow::Result<()>
+where
+    S: std::future::Future<Output = ()> + Send + 'static,
+{
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
         .map_err(|err| anyhow::anyhow!("binding API listener on {listen}: {err}"))?;
     tracing::info!(addr = %listen, "HTTP API listening");
-    axum::serve(listener, router(state))
+    axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(|err| anyhow::anyhow!("API server failed: {err}"))?;

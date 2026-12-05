@@ -9,11 +9,7 @@
 //! * `backup` — snapshot SQLite + Maildir into a directory.
 //! * `verify` — integrity-check the database and referenced files.
 
-mod api;
-mod audit;
-mod http;
-mod metrics;
-mod serve;
+use anymail::serve;
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;

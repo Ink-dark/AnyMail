@@ -1046,6 +1046,35 @@ impl Database {
             params![batch_id, ts],
         )?)
     }
+
+    /// Age in seconds of the oldest pending queue row, if any.
+    pub fn oldest_pending_age_secs(&self) -> StoreResult<Option<u64>> {
+        let conn = self.lock();
+        let oldest: Option<i64> = conn.query_row(
+            "SELECT MIN(next_attempt_at) FROM outbound_queue WHERE status = 'pending'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(oldest.map(|ts| (now() - ts).max(0) as u64))
+    }
+
+    /// Re-arms up to `limit` permanently failed rows, oldest first.
+    ///
+    /// Used by `/_ops/queue/retry` when the operator does not name a batch.
+    pub fn retry_dead(&self, limit: usize) -> StoreResult<usize> {
+        let conn = self.lock();
+        let ts = now();
+        Ok(conn.execute(
+            "UPDATE outbound_queue
+             SET status = 'pending', attempts = 0, next_attempt_at = ?1,
+                 last_error = NULL, updated_at = ?1
+             WHERE id IN (
+                 SELECT id FROM outbound_queue WHERE status = 'dead'
+                 ORDER BY id ASC LIMIT ?2
+             )",
+            params![ts, limit as i64],
+        )?)
+    }
 }
 
 /// Adds a column when the table does not already have it.
@@ -1244,7 +1273,7 @@ impl OutboundQueue for Database {
             let ts = now();
             let tx = conn.transaction()?;
             let mut stmt = tx.prepare(
-                "SELECT id, envelope, attempts, blob_id FROM outbound_queue
+                "SELECT id, envelope, attempts, blob_id, batch_id FROM outbound_queue
                  WHERE status = 'pending' AND next_attempt_at <= ?1
                  ORDER BY next_attempt_at ASC LIMIT ?2",
             )?;
@@ -1255,13 +1284,14 @@ impl OutboundQueue for Database {
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)?,
                         r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(stmt);
 
             let mut items = Vec::with_capacity(rows.len());
-            for (id, envelope, attempts, blob_id) in rows {
+            for (id, envelope, attempts, blob_id, batch_id) in rows {
                 tx.execute(
                     "UPDATE outbound_queue
                      SET attempts = attempts + 1, next_attempt_at = ?2, updated_at = ?3
@@ -1285,6 +1315,7 @@ impl OutboundQueue for Database {
                     id,
                     payload,
                     attempts: attempts.max(0) as u32 + 1,
+                    batch_id,
                 });
             }
             tx.commit()?;
