@@ -152,6 +152,7 @@ fn session_context(
         db,
         spf: None,
         auth: None,
+        filters: None,
     })
 }
 

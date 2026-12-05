@@ -326,16 +326,31 @@ impl Sender {
     /// MX lookup ordered by preference; falls back to the A record target
     /// (the domain itself) when no MX records exist (FR-S5).
     async fn resolve_mx(&self, domain: &str) -> Result<Vec<String>, SendError> {
-        let mut mxs: Vec<(u16, String)> = match self.inner.resolver.mx_lookup(domain).await {
-            Ok(lookup) => lookup
-                .iter()
-                .map(|m| (m.preference(), m.exchange().to_string()))
-                .collect(),
+        let mut mxs: Vec<(u16, String)> = Vec::new();
+        let mut null_mx = false;
+        match self.inner.resolver.mx_lookup(domain).await {
+            Ok(lookup) => {
+                for record in lookup.iter() {
+                    let exchange = record.exchange().to_utf8();
+                    if is_null_mx_exchange(&exchange) {
+                        null_mx = true;
+                    } else {
+                        mxs.push((record.preference(), exchange));
+                    }
+                }
+            }
             Err(e) => {
                 tracing::warn!(domain, error = %e, "MX lookup failed, trying A fallback");
-                Vec::new()
             }
-        };
+        }
+        // RFC 7505: a null MX ("0 .") declares that the domain accepts no
+        // mail. Bounce immediately instead of retrying forever.
+        if null_mx {
+            return Err(SendError::Permanent {
+                host: domain.to_owned(),
+                message: "domain publishes a null MX (RFC 7505) and accepts no mail".into(),
+            });
+        }
         mxs.sort_by_key(|(p, _)| *p);
         if mxs.is_empty() {
             // RFC 5321 §5.1: implicit MX = A/AAAA of the domain itself.
@@ -511,6 +526,12 @@ fn domain_of(addr: &str) -> String {
     addr.rsplit_once('@')
         .map(|(_, d)| d.to_owned())
         .unwrap_or_else(|| addr.to_owned())
+}
+
+/// RFC 7505 null MX: the single record is `0 .` (the DNS root).
+fn is_null_mx_exchange(exchange: &str) -> bool {
+    let exchange = exchange.trim();
+    exchange == "." || exchange.trim_end_matches('.').is_empty()
 }
 
 /// Domain of the first `From:` address in a raw message.
@@ -821,6 +842,18 @@ mod tests {
             out.truncate(out.len() - 2);
         }
         out
+    }
+
+    #[test]
+    fn null_mx_is_detected_and_bounces_permanently() {
+        assert!(is_null_mx_exchange("."));
+        assert!(is_null_mx_exchange(""));
+        assert!(!is_null_mx_exchange("mx.example.com"));
+        let err = SendError::Permanent {
+            host: "example.com".into(),
+            message: "null MX".into(),
+        };
+        assert!(!err.is_retryable());
     }
 
     #[test]

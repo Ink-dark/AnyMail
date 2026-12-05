@@ -20,6 +20,7 @@ pub struct AnyMailConfig {
     pub queue: QueueConfig,
     pub metrics: MetricsConfig,
     pub api: ApiConfig,
+    pub filter: FilterConfig,
     pub security: SecurityConfig,
 }
 
@@ -309,6 +310,33 @@ impl AnyMailConfig {
                 )));
             }
         }
+        if self.smtp.max_received_hops == 0 {
+            return Err(ConfigError::Semantic(
+                "[smtp].max_received_hops must be > 0".into(),
+            ));
+        }
+        if let Some(url) = &self.filter.rspamd_url {
+            if !(url.starts_with("http://") || url.starts_with("https://")) {
+                return Err(ConfigError::Semantic(format!(
+                    "[filter].rspamd_url {url:?} must start with http:// or https://"
+                )));
+            }
+        }
+        if let Some(addr) = &self.filter.clamav_addr {
+            let valid = addr
+                .rsplit_once(':')
+                .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+            if !valid {
+                return Err(ConfigError::Semantic(format!(
+                    "[filter].clamav_addr {addr:?} must be host:port"
+                )));
+            }
+        }
+        if self.filter.timeout_secs == 0 {
+            return Err(ConfigError::Semantic(
+                "[filter].timeout_secs must be > 0".into(),
+            ));
+        }
         if self.queue.max_attempts == 0 {
             return Err(ConfigError::Semantic(
                 "[queue].max_attempts must be > 0".into(),
@@ -544,6 +572,11 @@ pub struct SmtpConfig {
     pub max_connections: usize,
     /// Maximum concurrent connections from one peer IP (0 = unlimited).
     pub max_connections_per_ip: usize,
+    /// Reject messages with more than this many `Received:` headers
+    /// (RFC 5321 §4.5.3.1.7 loop defence).
+    pub max_received_hops: usize,
+    /// Reject messages whose `Received:` chain already names this server.
+    pub reject_loops: bool,
 }
 
 impl Default for SmtpConfig {
@@ -557,6 +590,8 @@ impl Default for SmtpConfig {
             greylist_window_secs: 300,
             max_connections: 256,
             max_connections_per_ip: 20,
+            max_received_hops: 50,
+            reject_loops: true,
         }
     }
 }
@@ -565,6 +600,46 @@ impl SmtpConfig {
     /// Whether both TLS files are configured (STARTTLS is only advertised then).
     pub fn tls_enabled(&self) -> bool {
         self.tls_cert.is_some() && self.tls_key.is_some()
+    }
+}
+
+/// `[filter]` — optional spam/virus scanning hooks.
+///
+/// Both filters are off by default so a bare deployment has no external
+/// dependency. `*_fail_open = true` accepts mail when the scanner is down;
+/// virus scanning defaults to fail-closed (tempfail) to avoid delivering
+/// unscanned content.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FilterConfig {
+    /// Rspamd `checkv2` endpoint, e.g. `http://127.0.0.1:11333/checkv2`.
+    pub rspamd_url: Option<String>,
+    /// Accept mail when Rspamd is unreachable (default true).
+    pub rspamd_fail_open: bool,
+    /// clamd TCP address, e.g. `127.0.0.1:3310`.
+    pub clamav_addr: Option<String>,
+    /// Accept mail when clamd is unreachable or errors (default false).
+    pub clamav_fail_open: bool,
+    /// Per-filter connect/read timeout.
+    pub timeout_secs: u64,
+}
+
+impl Default for FilterConfig {
+    fn default() -> Self {
+        Self {
+            rspamd_url: None,
+            rspamd_fail_open: true,
+            clamav_addr: None,
+            clamav_fail_open: false,
+            timeout_secs: 10,
+        }
+    }
+}
+
+impl FilterConfig {
+    /// Whether at least one scanner is configured.
+    pub fn enabled(&self) -> bool {
+        self.rspamd_url.is_some() || self.clamav_addr.is_some()
     }
 }
 
@@ -961,6 +1036,52 @@ listen = "0.0.0.0:9100"
         );
         let err = AnyMailConfig::from_toml_str(&raw).expect_err("incomplete arc");
         assert!(err.to_string().contains("arc"), "{err}");
+    }
+
+    #[test]
+    fn filter_and_loop_guard_defaults_are_safe() {
+        let cfg = AnyMailConfig::from_toml_str(&sample()).expect("valid");
+        assert!(cfg.filter.rspamd_url.is_none());
+        assert!(cfg.filter.clamav_addr.is_none());
+        assert!(cfg.filter.rspamd_fail_open);
+        assert!(!cfg.filter.clamav_fail_open);
+        assert_eq!(cfg.filter.timeout_secs, 10);
+        assert_eq!(cfg.smtp.max_received_hops, 50);
+        assert!(cfg.smtp.reject_loops);
+        assert!(!cfg.filter.enabled());
+    }
+
+    #[test]
+    fn rejects_invalid_filter_configuration() {
+        let bad_url = format!("{}\n[filter]\nrspamd_url = \"ftp://x\"\n", sample());
+        assert!(AnyMailConfig::from_toml_str(&bad_url).is_err());
+
+        let bad_addr = format!("{}\n[filter]\nclamav_addr = \"no-port\"\n", sample());
+        assert!(AnyMailConfig::from_toml_str(&bad_addr).is_err());
+
+        let zero_timeout = format!("{}\n[filter]\ntimeout_secs = 0\n", sample());
+        assert!(AnyMailConfig::from_toml_str(&zero_timeout).is_err());
+    }
+
+    #[test]
+    fn parses_filter_section() {
+        let raw = format!(
+            "{}\n[filter]\nrspamd_url = \"http://127.0.0.1:11333/checkv2\"\nclamav_addr = \"127.0.0.1:3310\"\n",
+            sample()
+        );
+        let cfg = AnyMailConfig::from_toml_str(&raw).expect("valid");
+        assert!(cfg.filter.enabled());
+        assert_eq!(
+            cfg.filter.rspamd_url.as_deref(),
+            Some("http://127.0.0.1:11333/checkv2")
+        );
+    }
+
+    #[test]
+    fn rejects_zero_received_hop_limit() {
+        let raw = sample().replace("[smtp]", "[smtp]\nmax_received_hops = 0");
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("zero hops");
+        assert!(err.to_string().contains("max_received_hops"), "{err}");
     }
 
     #[test]

@@ -13,6 +13,7 @@ use std::time::Duration;
 use anymail_store::{Database, GreylistDecision};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::filter::{FilterChain, ScanRequest, Verdict};
 use crate::{
     AuthVerdicts, HandlerError, IncomingMessage, MailHandler, ReceivePolicy, SpfEvaluator,
     SpfVerdict,
@@ -50,6 +51,8 @@ pub struct SessionContext {
     pub spf: Option<Arc<SpfEvaluator>>,
     /// `None` disables DKIM/DMARC verification.
     pub auth: Option<Arc<crate::InboundAuth>>,
+    /// Optional spam/virus scanner chain run after DATA.
+    pub filters: Option<Arc<FilterChain>>,
 }
 
 /// A framed SMTP connection.
@@ -405,6 +408,67 @@ where
                     let Some(transaction) = tx.take() else {
                         continue;
                     };
+
+                    // Loop defence before any expensive verification: a
+                    // message that already travelled through us (or has an
+                    // implausible hop count) must not be stored again.
+                    let received = received_headers(&data);
+                    if received.len() > policy.smtp.max_received_hops {
+                        tracing::warn!(
+                            hops = received.len(),
+                            sender = %transaction.sender,
+                            "rejecting message: too many Received headers"
+                        );
+                        self.reply("554 5.4.6 Too many hops (message loop)").await?;
+                        continue;
+                    }
+                    if policy.smtp.reject_loops && is_mail_loop(&received, &policy.helo_domain) {
+                        tracing::warn!(
+                            sender = %transaction.sender,
+                            "rejecting message: Received chain names this server"
+                        );
+                        self.reply("554 5.4.6 Mail loop detected").await?;
+                        continue;
+                    }
+
+                    if let Some(filters) = &ctx.filters {
+                        let peer_ip = peer.ip().to_string();
+                        let request = ScanRequest {
+                            peer_ip: &peer_ip,
+                            helo: helo.as_deref().unwrap_or(""),
+                            sender: &transaction.sender,
+                            recipients: &transaction.recipients,
+                            data: &data,
+                        };
+                        match filters.check(&request).await {
+                            Verdict::Accept => {}
+                            Verdict::Reject(reason) => {
+                                tracing::warn!(
+                                    sender = %transaction.sender,
+                                    reason,
+                                    "rejecting message: content filter"
+                                );
+                                self.reply(&format!(
+                                    "550 5.7.1 Message rejected by content filter: {reason}"
+                                ))
+                                .await?;
+                                continue;
+                            }
+                            Verdict::TempFail(reason) => {
+                                tracing::warn!(
+                                    sender = %transaction.sender,
+                                    reason,
+                                    "content filter unavailable"
+                                );
+                                self.reply(&format!(
+                                    "451 4.7.1 Content filter temporarily unavailable: {reason}"
+                                ))
+                                .await?;
+                                continue;
+                            }
+                        }
+                    }
+
                     // DKIM/DMARC need the complete message, so they run here
                     // (SPF was already evaluated from MAIL FROM).
                     let verdicts = match &ctx.auth {
@@ -602,6 +666,47 @@ async fn account_state(db: Arc<Database>, recipient: String) -> Result<(bool, bo
     .map_err(|e| format!("account task failed: {e}"))?
 }
 
+/// Received header values from the raw message, unfolded and in order.
+pub(crate) fn received_headers(raw: &[u8]) -> Vec<String> {
+    let header_block = match raw.windows(4).position(|window| window == b"\r\n\r\n") {
+        Some(index) => &raw[..index],
+        None => raw,
+    };
+    let text = String::from_utf8_lossy(header_block);
+    let mut values = Vec::new();
+    let mut current: Option<String> = None;
+    for line in text.split("\r\n") {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(value) = current.as_mut() {
+                value.push(' ');
+                value.push_str(line.trim());
+            }
+            continue;
+        }
+        if let Some(value) = current.take() {
+            values.push(value);
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            if name.eq_ignore_ascii_case("received") {
+                current = Some(value.trim().to_string());
+            }
+        }
+    }
+    if let Some(value) = current {
+        values.push(value);
+    }
+    values
+}
+
+/// Whether a `Received:` value was written by this server (loop).
+pub(crate) fn is_mail_loop(received: &[String], helo_domain: &str) -> bool {
+    let needle = format!(" by {} ", helo_domain.to_ascii_lowercase());
+    received.iter().any(|value| {
+        let value = format!(" {} ", value.to_ascii_lowercase());
+        value.contains(&needle)
+    })
+}
+
 /// Prepends `Received:` and `Authentication-Results:` headers (FR-R3).
 fn decorate_message(
     helo_domain: &str,
@@ -649,6 +754,7 @@ fn decorate_message(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::filter::MessageFilter;
     use anymail_core::config::{SmtpConfig, StoreConfig};
     use anymail_store::{build_attachment_store, MaildirWriter};
     use std::sync::Arc;
@@ -671,6 +777,15 @@ mod tests {
         }
 
         fn connection(&self, greylist: bool, tls_offered: bool) -> Harness {
+            self.connection_with(greylist, tls_offered, None)
+        }
+
+        fn connection_with(
+            &self,
+            greylist: bool,
+            tls_offered: bool,
+            filters: Option<Arc<FilterChain>>,
+        ) -> Harness {
             let policy = ReceivePolicy::new(
                 SmtpConfig {
                     local_domains: vec!["example.com".into()],
@@ -703,6 +818,7 @@ mod tests {
                 db: Arc::clone(&self.db),
                 spf: None,
                 auth: None,
+                filters,
             };
 
             let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -849,6 +965,129 @@ mod tests {
         assert!(text.starts_with("Received: from client.test"));
         assert!(text.contains("Authentication-Results: mail.example.com; spf=unknown"));
         assert!(text.contains("\r\n.dotted body\r\n"));
+    }
+
+    #[tokio::test]
+    async fn too_many_received_headers_are_rejected() {
+        let setup = Setup::new(300);
+        let mut h = setup.connection(false, false);
+        h.ehlo().await;
+        h.send("MAIL FROM:<bob@remote.org>").await;
+        h.expect("250").await;
+        h.send("RCPT TO:<alice@example.com>").await;
+        h.expect("250").await;
+        h.send("DATA").await;
+        h.expect("354").await;
+        for _ in 0..=SmtpConfig::default().max_received_hops {
+            h.send("Received: from somewhere.test by relay.test; for <alice@example.com>")
+                .await;
+        }
+        h.send("Subject: looped").await;
+        h.send("").await;
+        h.send("body").await;
+        h.send(".").await;
+        h.expect("554").await;
+        assert!(setup
+            .db
+            .list_mailbox("alice@example.com", 10)
+            .unwrap()
+            .is_empty());
+        drop(h);
+    }
+
+    #[tokio::test]
+    async fn a_received_chain_naming_this_server_is_a_loop() {
+        let setup = Setup::new(300);
+        let mut h = setup.connection(false, false);
+        h.ehlo().await;
+        h.send("MAIL FROM:<bob@remote.org>").await;
+        h.expect("250").await;
+        h.send("RCPT TO:<alice@example.com>").await;
+        h.expect("250").await;
+        h.send("DATA").await;
+        h.expect("354").await;
+        h.send("Received: from client.test by mail.example.com with ESMTP")
+            .await;
+        h.send("Subject: looped").await;
+        h.send("").await;
+        h.send("body").await;
+        h.send(".").await;
+        h.expect("554").await;
+        drop(h);
+    }
+
+    struct FixedVerdict(Verdict);
+
+    #[async_trait::async_trait]
+    impl MessageFilter for FixedVerdict {
+        async fn check(&self, _request: &ScanRequest<'_>) -> Verdict {
+            self.0.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn content_filter_rejection_is_a_permanent_failure() {
+        let setup = Setup::new(300);
+        let chain = Arc::new(FilterChain::new(
+            vec![Arc::new(FixedVerdict(Verdict::Reject(
+                "spam score too high".into(),
+            )))],
+            Duration::from_secs(1),
+        ));
+        let mut h = setup.connection_with(false, false, Some(chain));
+        h.ehlo().await;
+        h.send("MAIL FROM:<bob@remote.org>").await;
+        h.expect("250").await;
+        h.send("RCPT TO:<alice@example.com>").await;
+        h.expect("250").await;
+        h.send("DATA").await;
+        h.expect("354").await;
+        h.send("Subject: spam").await;
+        h.send("").await;
+        h.send("body").await;
+        h.send(".").await;
+        h.expect("550").await;
+        drop(h);
+    }
+
+    #[tokio::test]
+    async fn content_filter_tempfail_asks_the_client_to_retry() {
+        let setup = Setup::new(300);
+        let chain = Arc::new(FilterChain::new(
+            vec![Arc::new(FixedVerdict(Verdict::TempFail(
+                "scanner offline".into(),
+            )))],
+            Duration::from_secs(1),
+        ));
+        let mut h = setup.connection_with(false, false, Some(chain));
+        h.ehlo().await;
+        h.send("MAIL FROM:<bob@remote.org>").await;
+        h.expect("250").await;
+        h.send("RCPT TO:<alice@example.com>").await;
+        h.expect("250").await;
+        h.send("DATA").await;
+        h.expect("354").await;
+        h.send("Subject: later").await;
+        h.send("").await;
+        h.send("body").await;
+        h.send(".").await;
+        h.expect("451").await;
+        drop(h);
+    }
+
+    #[test]
+    fn received_headers_are_unfolded_and_loop_is_detected() {
+        let raw = b"From: a@b.test\r\n\
+Received: from client.test by mail.example.com\r\n\
+\twith ESMTP id 1\r\n\
+Received: from relay.test by other.test\r\n\
+\r\n\
+body\r\n";
+        let received = received_headers(raw);
+        assert_eq!(received.len(), 2);
+        assert!(received[0].contains("with ESMTP id 1"), "{received:?}");
+        assert!(is_mail_loop(&received, "mail.example.com"));
+        assert!(!is_mail_loop(&received, "unrelated.test"));
     }
 
     #[tokio::test]

@@ -52,6 +52,9 @@ greylist_window_secs = 300
 # 全局并发连接上限与每 IP 并发上限（0 表示不限制每 IP）
 max_connections = 256
 max_connections_per_ip = 20
+# 环路防护：Received 头超过该数量或已出现本机 by 域时直接 554
+max_received_hops = 50
+reject_loops = true
 
 [submission]
 # 认证用户提交邮件的端口（RFC 6409）；复用 [smtp] 的 TLS 证书
@@ -104,6 +107,16 @@ dead_retention_secs = 604800
 max_login_attempts = 5
 login_window_secs = 300
 lockout_secs = 900
+
+[filter]
+# 可选的反垃圾/反病毒接入点；都不配置则不启用。
+# Rspamd checkv2：reject→550，soft reject/greylist→451。
+# rspamd_url = "http://127.0.0.1:11333/checkv2"
+rspamd_fail_open = true
+# clamd INSTREAM：命中病毒→550；默认故障时不放行未扫描邮件（451）。
+# clamav_addr = "127.0.0.1:3310"
+clamav_fail_open = false
+timeout_secs = 10
 
 [metrics]
 listen = "0.0.0.0:9100"

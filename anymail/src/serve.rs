@@ -11,7 +11,7 @@ use anymail_imap::{ImapContext, ImapOptions, ImapServer};
 use anymail_smtp::server::{tls_acceptor, SmtpServer};
 use anymail_smtp::session::{SessionConfig, SessionContext};
 use anymail_smtp::submission::{SubmissionConfig, SubmissionContext, SubmissionServer};
-use anymail_smtp::{InboundAuth, MailHandler, ReceivePolicy, SpfEvaluator};
+use anymail_smtp::{FilterChain, InboundAuth, MailHandler, ReceivePolicy, SpfEvaluator};
 use anymail_store::{build_attachment_store, Database, MaildirWriter};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -107,6 +107,8 @@ pub async fn run(config_path: &Path) -> Result<()> {
         config.smtp.clone(),
         config.server.helo_domain.clone(),
     ));
+    let filters = FilterChain::from_config(&config.filter)
+        .map_err(|error| anyhow::anyhow!("configuring content filters: {error}"))?;
     let session_ctx = Arc::new(SessionContext {
         config: SessionConfig {
             policy,
@@ -116,6 +118,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
         db: Arc::clone(&db),
         spf,
         auth,
+        filters,
     });
 
     let sender = build_sender(&config).context("building the send backend")?;

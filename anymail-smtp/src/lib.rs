@@ -16,12 +16,14 @@
 //!   the maildir and records metadata (FR-R5).
 
 pub mod auth;
+pub mod filter;
 pub mod server;
 pub mod session;
 pub mod spf;
 pub mod submission;
 
 pub use auth::{AuthVerdicts, InboundAuth};
+pub use filter::{ClamAvFilter, FilterChain, MessageFilter, RspamdFilter, ScanRequest, Verdict};
 pub use server::{tls_acceptor, SmtpServer, TlsError};
 pub use session::{SessionConfig, SessionContext, SessionOutcome};
 pub use spf::{SpfEvaluator, SpfVerdict};

@@ -222,6 +222,7 @@ fn phase(ctx: &SessionContext, tls_offered: bool) -> SessionContext {
         db: Arc::clone(&ctx.db),
         spf: ctx.spf.clone(),
         auth: ctx.auth.clone(),
+        filters: ctx.filters.clone(),
     }
 }
 
@@ -291,6 +292,7 @@ mod tests {
             db,
             spf: None,
             auth: None,
+            filters: None,
         });
 
         let server = SmtpServer::bind("127.0.0.1:0", ctx, None).await.unwrap();

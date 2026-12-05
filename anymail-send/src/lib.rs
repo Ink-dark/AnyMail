@@ -35,6 +35,9 @@ pub enum SendError {
     Dns { domain: String, message: String },
     #[error("delivery via {host} failed: {message}")]
     Delivery { host: String, message: String },
+    /// Permanent failure that must bounce immediately (e.g. null MX).
+    #[error("permanent failure for {host}: {message}")]
+    Permanent { host: String, message: String },
     #[error("DKIM signing failed: {0}")]
     Dkim(String),
     #[error("configuration error: {0}")]
@@ -67,7 +70,10 @@ impl SendError {
             #[cfg(feature = "backend-direct")]
             SendError::Dns { .. } | SendError::Delivery { .. } => true,
             #[cfg(feature = "backend-direct")]
-            SendError::InvalidMail(_) | SendError::Dkim(_) | SendError::Config(_) => false,
+            SendError::InvalidMail(_)
+            | SendError::Dkim(_)
+            | SendError::Config(_)
+            | SendError::Permanent { .. } => false,
             #[cfg(feature = "backend-directmail")]
             SendError::Dm { status, .. } => {
                 // Connection failures are transient; so are throttling and
