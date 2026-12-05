@@ -128,6 +128,7 @@ dependencies = [
  "rsa",
  "rustls 0.23.48",
  "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tokio-rustls 0.26.6",

@@ -18,7 +18,8 @@ pub use attachments::{
     OssAttachmentStore, ParsedAttachment,
 };
 pub use db::{
-    Database, GreylistDecision, MailboxStatus, ReceivedMessage, StoredMessage, SCHEMA_VERSION,
+    Database, GreylistDecision, IdempotencyRecord, MailboxStatus, OutboundBatchStatus,
+    OutboundRecipientStatus, ReceivedMessage, StoredMessage, SCHEMA_VERSION,
 };
 pub use maildir::MaildirWriter;
 

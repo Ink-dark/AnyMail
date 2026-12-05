@@ -9,11 +9,15 @@
 //! * `backup` — snapshot SQLite + Maildir into a directory.
 //! * `verify` — integrity-check the database and referenced files.
 
+mod api;
+mod http;
+mod metrics;
+mod serve;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use anymail::serve;
 use anymail_core::{build_sender, AnyMailConfig, Mail};
 use anymail_store::Database;
 use argon2::password_hash::SaltString;
@@ -260,6 +264,15 @@ fn check_config(path: &Path) -> Result<()> {
         config.queue.max_attempts, config.queue.backoff_base_secs, config.queue.backoff_max_secs
     );
     println!("  metrics listen : {}", config.metrics.listen);
+    println!(
+        "  http api       : {} ({} token(s))",
+        if config.api.enabled() {
+            config.api.listen.as_str()
+        } else {
+            "disabled"
+        },
+        config.api.tokens.len()
+    );
     Ok(())
 }
 

@@ -24,7 +24,7 @@ fn now() -> i64 {
 
 /// Schema version stored in `PRAGMA user_version`. Bump whenever a step is
 /// appended to [`Database::migrate`]; downgrades are refused at startup.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Case-insensitive membership test for a space-separated IMAP flag list.
 fn has_flag(flags: &str, wanted: &str) -> bool {
@@ -81,6 +81,38 @@ pub struct MailboxStatus {
     pub uidnext: i64,
     /// UID validity value (immutable for the lifetime of this store).
     pub uidvalidity: i64,
+}
+
+/// Per-recipient state of an outbound submission batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundRecipientStatus {
+    pub recipient: String,
+    /// `pending`, `sent` or `dead`.
+    pub status: String,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub receipt: Option<String>,
+}
+
+/// Aggregated state of every queue row created by one API submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundBatchStatus {
+    pub batch_id: String,
+    pub total: u64,
+    pub pending: u64,
+    pub sent: u64,
+    pub dead: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub recipients: Vec<OutboundRecipientStatus>,
+}
+
+/// A stored API response, replayed for a repeated `Idempotency-Key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyRecord {
+    pub request_hash: String,
+    pub status: u16,
+    pub response: String,
 }
 
 /// Outcome of a greylist check (FR-R6).
@@ -232,6 +264,26 @@ impl Database {
         ensure_column(&conn, "outbound_queue", "blob_id", "INTEGER")?;
         ensure_column(&conn, "outbound_queue", "envelope_from", "TEXT")?;
         ensure_column(&conn, "outbound_queue", "recipient", "TEXT")?;
+        // Step 2: API idempotency records. Keyed by (token, key) so two
+        // tenants can never read each other's replayed response.
+        if current < 2 {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS idempotency_keys (
+                    token       TEXT    NOT NULL,
+                    key         TEXT    NOT NULL,
+                    request_hash TEXT   NOT NULL,
+                    status      INTEGER NOT NULL,
+                    response    TEXT    NOT NULL,
+                    created_at  INTEGER NOT NULL,
+                    expires_at  INTEGER NOT NULL,
+                    PRIMARY KEY (token, key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_idempotency_expiry
+                    ON idempotency_keys (expires_at);
+                "#,
+            )?;
+        }
         conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         tracing::info!(
             from = current,
@@ -799,6 +851,149 @@ impl Database {
         Ok(conn.execute(
             "DELETE FROM greylist WHERE first_seen <= ?1",
             params![cutoff],
+        )?)
+    }
+
+    /// Returns the batch id assigned to an enqueued row. The API needs it to
+    /// answer `POST /api/v1/messages` without changing the queue trait.
+    pub fn batch_id_for_row(&self, row_id: i64) -> StoreResult<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT batch_id FROM outbound_queue WHERE id = ?1",
+                params![row_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Aggregates every per-recipient row of one submission batch.
+    pub fn outbound_batch(&self, batch_id: &str) -> StoreResult<Option<OutboundBatchStatus>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(recipient, ''), status, attempts, last_error, receipt,
+                    created_at, updated_at
+             FROM outbound_queue WHERE batch_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![batch_id], |row| {
+                Ok((
+                    OutboundRecipientStatus {
+                        recipient: row.get(0)?,
+                        status: row.get(1)?,
+                        attempts: row.get::<_, i64>(2)?.max(0) as u32,
+                        last_error: row.get(3)?,
+                        receipt: row.get(4)?,
+                    },
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+
+        let mut pending = 0u64;
+        let mut sent = 0u64;
+        let mut dead = 0u64;
+        let mut created_at = i64::MAX;
+        let mut updated_at = i64::MIN;
+        let mut recipients = Vec::with_capacity(rows.len());
+        for (recipient, created, updated) in rows {
+            match recipient.status.as_str() {
+                "sent" => sent += 1,
+                "dead" => dead += 1,
+                _ => pending += 1,
+            }
+            created_at = created_at.min(created);
+            updated_at = updated_at.max(updated);
+            recipients.push(recipient);
+        }
+        let total = recipients.len() as u64;
+        Ok(Some(OutboundBatchStatus {
+            batch_id: batch_id.to_owned(),
+            total,
+            pending,
+            sent,
+            dead,
+            created_at,
+            updated_at,
+            recipients,
+        }))
+    }
+
+    /// Fetches a stored idempotent response, dropping it first when expired.
+    pub fn idempotency_get(
+        &self,
+        token: &str,
+        key: &str,
+    ) -> StoreResult<Option<IdempotencyRecord>> {
+        let conn = self.lock();
+        let ts = now();
+        conn.execute(
+            "DELETE FROM idempotency_keys WHERE token = ?1 AND key = ?2 AND expires_at <= ?3",
+            params![token, key, ts],
+        )?;
+        Ok(conn
+            .query_row(
+                "SELECT request_hash, status, response FROM idempotency_keys
+                 WHERE token = ?1 AND key = ?2",
+                params![token, key],
+                |row| {
+                    Ok(IdempotencyRecord {
+                        request_hash: row.get(0)?,
+                        status: row.get::<_, i64>(1)?.clamp(0, u16::MAX as i64) as u16,
+                        response: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Remembers a successful API response for `ttl`.
+    pub fn idempotency_put(
+        &self,
+        token: &str,
+        key: &str,
+        request_hash: &str,
+        status: u16,
+        response: &str,
+        ttl: Duration,
+    ) -> StoreResult<()> {
+        let conn = self.lock();
+        let ts = now();
+        let expires_at = ts + ttl.as_secs().max(1) as i64;
+        conn.execute(
+            "INSERT INTO idempotency_keys
+                 (token, key, request_hash, status, response, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(token, key) DO UPDATE SET
+                 request_hash = excluded.request_hash,
+                 status = excluded.status,
+                 response = excluded.response,
+                 created_at = excluded.created_at,
+                 expires_at = excluded.expires_at",
+            params![
+                token,
+                key,
+                request_hash,
+                status as i64,
+                response,
+                ts,
+                expires_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Removes expired idempotency records (hourly housekeeping).
+    pub fn purge_idempotency(&self) -> StoreResult<usize> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "DELETE FROM idempotency_keys WHERE expires_at <= ?1",
+            params![now()],
         )?)
     }
 }
@@ -1675,5 +1870,92 @@ mod tests {
             .unwrap();
         assert_eq!(db.purge_greylist(Duration::from_secs(3600)).unwrap(), 0);
         assert_eq!(db.purge_greylist(Duration::ZERO).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn outbound_batch_aggregates_recipients() {
+        let db = db();
+        let row = db
+            .enqueue(Mail {
+                from: "you@example.com".into(),
+                from_alias: None,
+                to: vec!["a@remote.org".into(), "b@remote.org".into()],
+                subject: "batch".into(),
+                text: Some("body".into()),
+                html: None,
+            })
+            .await
+            .unwrap();
+        let batch_id = db.batch_id_for_row(row).unwrap().expect("batch id");
+
+        let status = db.outbound_batch(&batch_id).unwrap().expect("batch");
+        assert_eq!(status.total, 2);
+        assert_eq!(status.pending, 2);
+        assert_eq!(status.sent, 0);
+        assert_eq!(status.dead, 0);
+        assert_eq!(status.recipients.len(), 2);
+
+        let ids: Vec<i64> = {
+            let conn = db.lock();
+            let mut stmt = conn
+                .prepare("SELECT id FROM outbound_queue WHERE batch_id = ?1 ORDER BY id")
+                .unwrap();
+            stmt.query_map(params![batch_id], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        db.mark_sent(ids[0], &Receipt::default()).await.unwrap();
+        db.mark_dead(ids[1], "550 no such user").await.unwrap();
+
+        let status = db.outbound_batch(&batch_id).unwrap().expect("batch");
+        assert_eq!(status.pending, 0);
+        assert_eq!(status.sent, 1);
+        assert_eq!(status.dead, 1);
+        assert!(status
+            .recipients
+            .iter()
+            .any(|r| r.last_error.as_deref() == Some("550 no such user")));
+        assert!(db.outbound_batch("missing-batch").unwrap().is_none());
+    }
+
+    #[test]
+    fn idempotency_records_are_tenant_scoped_and_expire() {
+        let db = db();
+        let hash = "sha256:abc";
+        db.idempotency_put(
+            "token-a",
+            "key-1",
+            hash,
+            202,
+            r#"{"ok":true}"#,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
+
+        let record = db
+            .idempotency_get("token-a", "key-1")
+            .unwrap()
+            .expect("stored");
+        assert_eq!(record.status, 202);
+        assert_eq!(record.request_hash, hash);
+        assert_eq!(record.response, r#"{"ok":true}"#);
+
+        // Another tenant must not see the response.
+        assert!(db.idempotency_get("token-b", "key-1").unwrap().is_none());
+
+        // Expired records are dropped on read.
+        db.idempotency_put("token-a", "key-2", hash, 202, "{}", Duration::from_secs(1))
+            .unwrap();
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE idempotency_keys SET expires_at = ?1 WHERE key = 'key-2'",
+                params![now() - 1],
+            )
+            .unwrap();
+        }
+        assert!(db.idempotency_get("token-a", "key-2").unwrap().is_none());
+        assert_eq!(db.purge_idempotency().unwrap(), 0);
     }
 }

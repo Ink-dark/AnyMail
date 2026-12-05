@@ -211,6 +211,22 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let http_task =
         tokio::spawn(async move { serve_http(http_state, http_listen, http_stop).await });
 
+    // The API is opt-in: without configured bearer tokens there is no
+    // listener, so an empty `[api]` section cannot accidentally expose a
+    // send endpoint.
+    let api_task = if config.api.enabled() {
+        let api_state = crate::api::state(Arc::clone(&db), config.api.clone());
+        let api_listen = config.api.listen.clone();
+        Some(tokio::spawn(crate::api::serve_api(
+            api_state,
+            api_listen,
+            wait_stop(stop_rx.clone()),
+        )))
+    } else {
+        tracing::info!("[api] has no tokens; HTTP API disabled");
+        None
+    };
+
     let worker_stop = wait_stop(stop_rx.clone());
     let worker_task = tokio::spawn({
         let worker = Arc::clone(&worker);
@@ -246,6 +262,13 @@ pub async fn run(config_path: &Path) -> Result<()> {
                         Ok(_) => {}
                         Err(err) => tracing::warn!(error = %err, "dead queue purge failed"),
                     }
+                    match purge_db.purge_idempotency() {
+                        Ok(removed) if removed > 0 => {
+                            tracing::info!(removed, "purged expired idempotency records");
+                        }
+                        Ok(_) => {}
+                        Err(err) => tracing::warn!(error = %err, "idempotency purge failed"),
+                    }
                 }
                 _ = wait_stop(purge_stop.clone()) => break,
             }
@@ -280,6 +303,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
     log_join("imap", imap_result);
     if let Some(task) = imaps_task {
         log_join("imaps", task.await);
+    }
+    if let Some(task) = api_task {
+        log_join("api", task.await);
     }
     Ok(())
 }

@@ -9,9 +9,6 @@ repository.workspace = true
 # Build matrix (PRD §6):
 #   cargo build --release --no-default-features --features backend-direct
 #   cargo build --release --no-default-features --features backend-directmail
-#
-# `backend-directmail` relays through the specialized Python service in
-# `services/directmail`; it does not link the Aliyun C SDK.
 [features]
 default = ["backend-direct"]
 backend-direct = [
@@ -52,13 +49,15 @@ serde_json = { workspace = true }
 argon2 = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+sha2 = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
-tempfile = "3"
-# Router-level integration tests call handlers without opening a socket.
 tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
 # STARTTLS end-to-end test: self-signed certificate + TLS client.
 rcgen = "0.13"
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
+# Building a retryable DirectMail error in the queue tests.
+aliyun-dm = { workspace = true }

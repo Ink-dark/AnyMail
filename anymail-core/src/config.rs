@@ -19,8 +19,15 @@ pub struct AnyMailConfig {
     pub store: StoreConfig,
     pub queue: QueueConfig,
     pub metrics: MetricsConfig,
+    pub api: ApiConfig,
     pub security: SecurityConfig,
 }
+
+/// Scopes an API token may be granted.
+///
+/// Kept in one place so configuration validation and the request handlers
+/// cannot drift apart.
+pub const API_SCOPES: &[&str] = &["mail:send", "outbound:read", "events:read"];
 
 impl AnyMailConfig {
     /// Loads and validates configuration from a TOML file.
@@ -95,6 +102,53 @@ impl AnyMailConfig {
                 "invalid [metrics].listen {:?}",
                 self.metrics.listen
             )));
+        }
+        if self.api.listen.parse::<std::net::SocketAddr>().is_err() {
+            return Err(ConfigError::Semantic(format!(
+                "invalid [api].listen {:?}",
+                self.api.listen
+            )));
+        }
+        if self.api.max_body_bytes == 0 {
+            return Err(ConfigError::Semantic(
+                "[api].max_body_bytes must be > 0".into(),
+            ));
+        }
+        if self.api.idempotency_ttl_secs == 0 {
+            return Err(ConfigError::Semantic(
+                "[api].idempotency_ttl_secs must be > 0".into(),
+            ));
+        }
+        let mut seen_tokens = std::collections::HashSet::new();
+        for (index, token) in self.api.tokens.iter().enumerate() {
+            if token.token.len() < 16 {
+                return Err(ConfigError::Semantic(format!(
+                    "[[api.tokens]] entry {index} is too short: use at least 16 characters"
+                )));
+            }
+            if !seen_tokens.insert(token.token.as_str()) {
+                return Err(ConfigError::Semantic(
+                    "duplicate [[api.tokens]] token".into(),
+                ));
+            }
+            if token.scopes.is_empty() {
+                return Err(ConfigError::Semantic(format!(
+                    "[[api.tokens]] entry {index} must grant at least one scope"
+                )));
+            }
+            for scope in &token.scopes {
+                if !API_SCOPES.contains(&scope.as_str()) {
+                    return Err(ConfigError::Semantic(format!(
+                        "[[api.tokens]] entry {index} has unknown scope {scope:?}; known scopes: {}",
+                        API_SCOPES.join(", ")
+                    )));
+                }
+            }
+            if token.rate_limit_per_minute == 0 {
+                return Err(ConfigError::Semantic(format!(
+                    "[[api.tokens]] entry {index} rate_limit_per_minute must be > 0"
+                )));
+            }
         }
         if self
             .submission
@@ -530,6 +584,74 @@ impl Default for MetricsConfig {
     }
 }
 
+/// `[api]` — authenticated HTTP API for sending and status queries.
+///
+/// The API is only started when at least one token is configured; `listen`
+/// defaults to loopback so an operator must opt in to network exposure.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiConfig {
+    /// Address the HTTP API binds, e.g. `127.0.0.1:8080`.
+    pub listen: String,
+    /// Maximum accepted request body in bytes (multipart included).
+    pub max_body_bytes: usize,
+    /// How long an `Idempotency-Key` response is remembered.
+    pub idempotency_ttl_secs: u64,
+    /// Bearer tokens. With an empty list the API is disabled.
+    pub tokens: Vec<ApiTokenConfig>,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8080".into(),
+            max_body_bytes: 25 * 1024 * 1024,
+            idempotency_ttl_secs: 24 * 3600,
+            tokens: Vec::new(),
+        }
+    }
+}
+
+impl ApiConfig {
+    /// Whether the HTTP API should be started.
+    pub fn enabled(&self) -> bool {
+        !self.tokens.is_empty()
+    }
+}
+
+/// A bearer token and the scopes it may exercise.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiTokenConfig {
+    /// Secret bearer token. Compared in constant time.
+    pub token: String,
+    /// Granted scopes (see [`API_SCOPES`]).
+    pub scopes: Vec<String>,
+    /// Requests allowed per rolling minute for this token.
+    pub rate_limit_per_minute: u32,
+}
+
+impl Default for ApiTokenConfig {
+    fn default() -> Self {
+        Self {
+            token: String::new(),
+            scopes: vec!["mail:send".into(), "outbound:read".into()],
+            rate_limit_per_minute: 60,
+        }
+    }
+}
+
+impl std::fmt::Debug for ApiTokenConfig {
+    /// Never print the secret in logs or `check-config` output.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiTokenConfig")
+            .field("token", &"<redacted>")
+            .field("scopes", &self.scopes)
+            .field("rate_limit_per_minute", &self.rate_limit_per_minute)
+            .finish()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,5 +801,74 @@ listen = "0.0.0.0:9100"
         let cfg = AnyMailConfig::load(&path).unwrap();
         assert_eq!(cfg.server.listen, "0.0.0.0:25");
         assert!(AnyMailConfig::load(dir.path().join("missing.toml")).is_err());
+    }
+
+    #[test]
+    fn api_defaults_to_loopback_and_disabled() {
+        let cfg = AnyMailConfig::from_toml_str(&sample()).expect("valid");
+        assert_eq!(cfg.api.listen, "127.0.0.1:8080");
+        assert!(!cfg.api.enabled());
+        assert_eq!(cfg.api.idempotency_ttl_secs, 24 * 3600);
+        assert_eq!(cfg.api.max_body_bytes, cfg.smtp.max_message_size as usize);
+    }
+
+    const API_SECTION: &str = r#"
+[api]
+listen = "127.0.0.1:8080"
+
+[[api.tokens]]
+token = "0123456789abcdef"
+scopes = ["mail:send", "outbound:read"]
+rate_limit_per_minute = 30
+"#;
+
+    #[test]
+    fn parses_api_tokens() {
+        let raw = format!("{}\n{API_SECTION}", sample());
+        let cfg = AnyMailConfig::from_toml_str(&raw).expect("valid");
+        assert!(cfg.api.enabled());
+        assert_eq!(cfg.api.tokens[0].rate_limit_per_minute, 30);
+        assert_eq!(cfg.api.tokens[0].scopes.len(), 2);
+    }
+
+    #[test]
+    fn rejects_short_api_token() {
+        let raw = format!(
+            "{}\n{}",
+            sample(),
+            API_SECTION.replace("0123456789abcdef", "short")
+        );
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("short token must fail");
+        assert!(err.to_string().contains("too short"), "{err}");
+    }
+
+    #[test]
+    fn rejects_unknown_api_scope() {
+        let raw = format!(
+            "{}\n{}",
+            sample(),
+            API_SECTION.replace("\"outbound:read\"", "\"admin:everything\"")
+        );
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("unknown scope must fail");
+        assert!(err.to_string().contains("unknown scope"), "{err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_api_tokens() {
+        let raw = format!("{}{}", sample(), API_SECTION.replacen("[api]", "", 1));
+        let raw = format!("{raw}\n[[api.tokens]]\ntoken = \"0123456789abcdef\"\n");
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("duplicate token must fail");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+    }
+
+    #[test]
+    fn api_token_debug_redacts_secret() {
+        let token = ApiTokenConfig {
+            token: "super-secret-token".into(),
+            ..ApiTokenConfig::default()
+        };
+        let rendered = format!("{token:?}");
+        assert!(!rendered.contains("super-secret-token"), "{rendered}");
+        assert!(rendered.contains("redacted"), "{rendered}");
     }
 }
