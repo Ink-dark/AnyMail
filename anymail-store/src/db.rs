@@ -894,7 +894,7 @@ impl OutboundQueue for Database {
             const LEASE_SECS: i64 = 300;
             let tx = conn.transaction()?;
             let mut stmt = tx.prepare(
-                "SELECT id, envelope, attempts, blob_id FROM outbound_queue
+                "SELECT id, envelope, attempts, blob_id, batch_id FROM outbound_queue
                  WHERE status = 'pending' AND next_attempt_at <= ?1
                  ORDER BY next_attempt_at ASC LIMIT ?2",
             )?;
@@ -905,13 +905,14 @@ impl OutboundQueue for Database {
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)?,
                         r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(stmt);
 
             let mut items = Vec::with_capacity(rows.len());
-            for (id, envelope, attempts, blob_id) in rows {
+            for (id, envelope, attempts, blob_id, batch_id) in rows {
                 tx.execute(
                     "UPDATE outbound_queue
                      SET attempts = attempts + 1, next_attempt_at = ?2, updated_at = ?3
@@ -935,6 +936,7 @@ impl OutboundQueue for Database {
                     id,
                     payload,
                     attempts: attempts.max(0) as u32 + 1,
+                    batch_id,
                 });
             }
             tx.commit()?;
@@ -1018,6 +1020,74 @@ impl OutboundQueue for Database {
             Ok(stats)
         })
         .await
+    }
+}
+
+impl Database {
+    /// Age in seconds of the oldest message still waiting for delivery.
+    ///
+    /// `None` when the queue has no pending rows. Used by `/status/summary`;
+    /// alerting on this value beats alerting on raw depth because it reflects
+    /// actual delivery delay.
+    pub async fn oldest_pending_age_secs(&self) -> StoreResult<Option<u64>> {
+        self.blocking(|conn| {
+            let ts = now();
+            let oldest: Option<i64> = conn
+                .query_row(
+                    "SELECT MIN(next_attempt_at) FROM outbound_queue WHERE status = 'pending'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(oldest.map(|at| (ts - at).max(0) as u64))
+        })
+        .await
+        .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
+    /// Moves up to `limit` dead rows back to `pending` with a fresh attempt
+    /// counter, e.g. after a downstream outage was resolved. Returns how many
+    /// rows were requeued.
+    pub async fn retry_dead(&self, limit: usize) -> StoreResult<usize> {
+        self.blocking(move |conn| {
+            let limit = limit.max(1) as i64;
+            let ts = now();
+            let tx = conn.transaction()?;
+            let ids: Vec<i64> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM outbound_queue WHERE status = 'dead'
+                     ORDER BY updated_at ASC LIMIT ?1",
+                )?;
+                let rows = stmt
+                    .query_map(params![limit], |r| r.get(0))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                rows
+            };
+            for id in &ids {
+                tx.execute(
+                    "UPDATE outbound_queue
+                     SET status = 'pending', attempts = 0, next_attempt_at = ?2,
+                         last_error = NULL, updated_at = ?2
+                     WHERE id = ?1",
+                    params![id, ts],
+                )?;
+            }
+            tx.commit()?;
+            Ok(ids.len())
+        })
+        .await
+        .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
+    /// Deletes every dead row and returns how many were removed.
+    pub async fn purge_dead(&self) -> StoreResult<usize> {
+        self.blocking(|conn| {
+            let removed = conn.execute("DELETE FROM outbound_queue WHERE status = 'dead'", [])?;
+            Ok(removed)
+        })
+        .await
+        .map_err(|e| StoreError::Other(e.to_string()))
     }
 }
 
@@ -1466,5 +1536,49 @@ mod tests {
             .unwrap();
         assert_eq!(db.purge_greylist(Duration::from_secs(3600)).unwrap(), 0);
         assert_eq!(db.purge_greylist(Duration::ZERO).unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn oldest_pending_age_tracks_the_queue() {
+        let db = db();
+        assert_eq!(db.oldest_pending_age_secs().await.unwrap(), None);
+
+        let id = db.enqueue(sample_mail()).await.unwrap();
+        let age = db.oldest_pending_age_secs().await.unwrap().unwrap();
+        assert!(age < 5, "fresh queue age {age}");
+
+        // Backdate the scheduled attempt to simulate a stuck delivery.
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE outbound_queue SET next_attempt_at = ?2 WHERE id = ?1",
+                params![id, now() - 400],
+            )
+            .unwrap();
+        }
+        let age = db.oldest_pending_age_secs().await.unwrap().unwrap();
+        assert!(age >= 400, "backdated age {age}");
+    }
+
+    #[tokio::test]
+    async fn dead_rows_can_be_retried_and_purged() {
+        let db = db();
+        let a = db.enqueue(sample_mail()).await.unwrap();
+        let b = db.enqueue(sample_mail()).await.unwrap();
+        db.claim_due(10).await.unwrap();
+        db.mark_dead(a, "permanent").await.unwrap();
+        db.mark_dead(b, "permanent").await.unwrap();
+        assert_eq!(db.stats().await.unwrap().dead, 2);
+
+        // Retry one row: it leaves the dead state and becomes due immediately.
+        assert_eq!(db.retry_dead(1).await.unwrap(), 1);
+        let stats = db.stats().await.unwrap();
+        assert_eq!(stats.dead, 1);
+        assert_eq!(stats.pending, 1);
+        assert_eq!(db.claim_due(10).await.unwrap().len(), 1);
+
+        // Purge removes the remaining dead row.
+        assert_eq!(db.purge_dead().await.unwrap(), 1);
+        assert_eq!(db.purge_dead().await.unwrap(), 0);
     }
 }

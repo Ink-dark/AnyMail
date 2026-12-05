@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anymail_send::{Mail, Receipt, SendError, Sender};
+use anymail_send::{Mail, Receipt, SendError, SendMeta, Sender};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -110,6 +110,27 @@ pub struct QueueItem {
     pub payload: QueuePayload,
     /// Attempts already made (0 on first try).
     pub attempts: u32,
+    /// Submission batch id shared by every per-recipient row.
+    pub batch_id: Option<String>,
+}
+
+impl QueueItem {
+    /// Stable `<batch_id>:<recipient>` key for the sidecar (24h dedupe).
+    ///
+    /// Falls back to the row id for payloads enqueued without a batch, so
+    /// retries never change the key either way.
+    pub fn idempotency_key(&self) -> String {
+        let recipient = self
+            .payload
+            .recipients()
+            .first()
+            .map(String::as_str)
+            .unwrap_or_default();
+        match &self.batch_id {
+            Some(batch) => format!("{batch}:{recipient}"),
+            None => format!("q{}:{recipient}", self.id),
+        }
+    }
 }
 
 /// Aggregate queue counters for `/metrics`.
@@ -452,17 +473,21 @@ pub struct BatchOutcome {
 /// state machine can be exercised end-to-end with a controllable transport.
 pub trait MailTransport: Send + Sync {
     /// Attempts delivery once.
-    fn deliver(
-        &self,
-        payload: &QueuePayload,
-    ) -> impl Future<Output = Result<Receipt, SendError>> + Send;
+    fn deliver(&self, item: &QueueItem) -> impl Future<Output = Result<Receipt, SendError>> + Send;
 }
 
 impl MailTransport for Sender {
-    async fn deliver(&self, payload: &QueuePayload) -> Result<Receipt, SendError> {
-        match payload {
-            QueuePayload::Mail(mail) => self.send(mail).await,
-            QueuePayload::Raw { from, to, data } => self.send_raw(from, to, data).await,
+    async fn deliver(&self, item: &QueueItem) -> Result<Receipt, SendError> {
+        let meta = SendMeta {
+            trace_id: item
+                .batch_id
+                .clone()
+                .or_else(|| Some(format!("queue-{}", item.id))),
+            idempotency_key: Some(item.idempotency_key()),
+        };
+        match &item.payload {
+            QueuePayload::Mail(mail) => self.send_with_meta(mail, &meta).await,
+            QueuePayload::Raw { from, to, data } => self.send_raw(from, to, data, &meta).await,
         }
     }
 }
@@ -534,7 +559,7 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
 
         for item in items {
             let id = item.id;
-            match self.sender.deliver(&item.payload).await {
+            match self.sender.deliver(&item).await {
                 Ok(receipt) => {
                     tracing::info!(
                         queue_id = id,
@@ -838,7 +863,7 @@ mod tests {
     }
 
     impl MailTransport for FakeTransport {
-        async fn deliver(&self, _payload: &QueuePayload) -> Result<Receipt, SendError> {
+        async fn deliver(&self, _item: &QueueItem) -> Result<Receipt, SendError> {
             match self.steps.lock().unwrap().pop_front() {
                 Some(Step::Ok) | None => Ok(Receipt::default()),
                 Some(Step::Retryable) => Err(retryable_error()),
@@ -859,6 +884,7 @@ mod tests {
                 html: None,
             }),
             attempts,
+            batch_id: None,
         }
     }
 

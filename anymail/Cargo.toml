@@ -52,9 +52,12 @@ serde_json = { workspace = true }
 argon2 = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+# Router-level integration tests call handlers without opening a socket.
+tower = { version = "0.5", features = ["util"] }
 # STARTTLS end-to-end test: self-signed certificate + TLS client.
 rcgen = "0.13"
 rustls = { workspace = true }

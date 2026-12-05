@@ -24,8 +24,9 @@ connect_timeout_secs = 30
 [send.directmail]
 # 特化的 Python 发信服务（services/directmail），支持 Advanced 附件。
 # AccessKey 放在服务端环境变量，不写在这里。
-service_url = "http://127.0.0.1:8081/send"
-# token = "change-me"   # 与服务端 RELAY_TOKEN 一致
+service_url = "http://127.0.0.1:8081/v1/send"
+# 必填，与服务端 RELAY_TOKEN 一致；服务端无 token 时拒绝启动发信请求。
+token = "change-me"
 from_alias = "noreply"
 timeout_secs = 30
 
@@ -81,5 +82,19 @@ max_login_attempts = 5
 login_window_secs = 300
 lockout_secs = 900
 
+[api]
+# 公网 HTTP 入口（反代到 :443）：/status/* 与未来的 /api/v1/*
+listen = "127.0.0.1:8080"
+# /_ops/* 管理令牌；不配置时仅允许回环地址访问
+# admin_token = "change-me"
+# 匿名 /status/summary 每 IP 每分钟请求上限
+status_rate_limit_per_min = 10
+# 业务 API 服务账号（Bearer）；scopes: mail:send | mail:read | stats:read | account:manage
+# [[api.service_tokens]]
+# token = "change-me-too"
+# account = "alice@yourdomain.com"
+# scopes = ["mail:read"]
+
 [metrics]
-listen = "0.0.0.0:9100"
+# 仅挂 /_ops/*，保持在回环或内网，绝不能暴露公网
+listen = "127.0.0.1:9100"

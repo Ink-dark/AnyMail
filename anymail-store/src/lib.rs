@@ -37,6 +37,8 @@ pub enum StoreError {
     Serde(#[from] serde_json::Error),
     #[error("attachment store error: {0}")]
     Attachment(String),
+    #[error("invalid folder name: {0:?}")]
+    InvalidFolder(String),
     #[error("{0}")]
     Other(String),
 }

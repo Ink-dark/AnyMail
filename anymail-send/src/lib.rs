@@ -132,6 +132,18 @@ impl fmt::Display for Mail {
     }
 }
 
+/// Per-message metadata for backends that need delivery context.
+///
+/// The queue provides a stable idempotency key so a lost HTTP response never
+/// turns into a duplicate send; the direct backend ignores it.
+#[derive(Debug, Clone, Default)]
+pub struct SendMeta {
+    /// Trace id propagated to the sidecar (and its logs).
+    pub trace_id: Option<String>,
+    /// Stable `<batch_id>:<recipient>` key (see the sidecar contract).
+    pub idempotency_key: Option<String>,
+}
+
 /// Receipt of a successful send.
 #[derive(Debug, Clone, Default)]
 pub struct Receipt {

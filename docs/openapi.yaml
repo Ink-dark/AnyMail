@@ -1,0 +1,380 @@
+openapi: 3.1.0
+info:
+  title: AnyMail API
+  version: 0.1.0
+  description: |
+    AnyMail 的唯一业务入口。`/status/*` 与 `/_ops/*` 已实现；
+    `/api/v1/messages`（POST）与 `/api/v1/events` 为契约先行，标注
+    `x-anymail-status: planned`，实现前请勿依赖。
+servers:
+  - url: https://api.example.com
+    description: 生产（反代终结 TLS）
+  - url: http://127.0.0.1:8080
+    description: 本机直连
+tags:
+  - name: status
+  - name: mail
+  - name: ops
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: `[api].service_tokens` 中声明的服务账号令牌
+    cookie:
+      type: apiKey
+      in: cookie
+      name: am_session
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: 24h 内 `(account, key)` 去重；重放返回首次的 batch_id
+      schema: { type: string, format: uuid }
+    Mailbox:
+      name: mailbox
+      in: query
+      description: 邮箱键；省略时使用令牌所属账号（INBOX）
+      schema: { type: string }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+  responses:
+    Unauthenticated:
+      description: 缺少或无效令牌
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    Forbidden:
+      description: 令牌缺少 scope 或不拥有该资源
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    NotFound:
+      description: 资源不存在或不属于该账号
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+    RateLimited:
+      description: 超出配额
+      headers:
+        Retry-After: { schema: { type: integer } }
+        X-RateLimit-Limit: { schema: { type: integer } }
+        X-RateLimit-Remaining: { schema: { type: integer } }
+        X-RateLimit-Reset: { schema: { type: integer } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ErrorEnvelope' }
+  schemas:
+    ErrorEnvelope:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, retryable]
+          properties:
+            code:
+              type: string
+              enum:
+                - UNAUTHENTICATED
+                - FORBIDDEN
+                - NOT_FOUND
+                - INVALID_MAIL
+                - IDEMPOTENCY_CONFLICT
+                - RATE_LIMITED
+                - SEND_TEMPORARY
+                - SEND_PERMANENT
+                - INTERNAL
+            message: { type: string }
+            retryable: { type: boolean }
+            retry_after_ms: { type: [integer, "null"] }
+            trace_id: { type: string }
+    MailboxSummary:
+      type: object
+      required: [id]
+      properties:
+        id: { type: string, examples: ["alice@example.com/Sent"] }
+        messages: { type: integer }
+        unseen: { type: integer }
+    MessageSummary:
+      type: object
+      properties:
+        id: { type: integer, format: int64 }
+        mailbox: { type: string }
+        from: { type: string }
+        subject: { type: string }
+        message_id: { type: [string, "null"] }
+        size: { type: integer }
+        received_at: { type: integer, format: int64, description: Unix 秒 }
+        auth:
+          type: object
+          properties:
+            spf: { type: [string, "null"] }
+            dkim: { type: [string, "null"] }
+            dmarc: { type: [string, "null"] }
+        attachments:
+          type: array
+          items:
+            type: object
+            properties:
+              filename: { type: string }
+              content_type: { type: string }
+              size: { type: integer }
+    StatusSummary:
+      type: object
+      properties:
+        service: { type: string, const: anymail }
+        version: { type: string }
+        sha: { type: string }
+        uptime_sec: { type: integer }
+        components: { type: object, additionalProperties: true }
+        dns: { type: object, additionalProperties: true }
+        tls: { type: object, additionalProperties: true }
+paths:
+  /status/live:
+    get:
+      tags: [status]
+      summary: 进程存活（`/healthz` 为别名）
+      responses:
+        '200':
+          description: 存活
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { status: { type: string, const: ok } }
+  /healthz:
+    get:
+      tags: [status]
+      summary: `/status/live` 别名
+      responses:
+        '200': { description: 存活 }
+  /status/ready:
+    get:
+      tags: [status]
+      summary: 可接流量（DB、队列 worker、发信后端）
+      responses:
+        '200': { description: ready }
+        '503': { description: not ready }
+  /status/startup:
+    get:
+      tags: [status]
+      summary: 初始化完成（迁移、DKIM）
+      responses:
+        '200': { description: ready }
+        '503': { description: starting }
+  /status/summary:
+    get:
+      tags: [status]
+      summary: 匿名健康摘要（10 req/min/IP）
+      responses:
+        '200':
+          description: 摘要
+          headers:
+            X-RateLimit-Limit: { schema: { type: integer } }
+            X-RateLimit-Remaining: { schema: { type: integer } }
+            X-RateLimit-Reset: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StatusSummary' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /api/v1/mailboxes:
+    get:
+      tags: [mail]
+      summary: 列出令牌所属账号的文件夹
+      security: [{ bearer: [] }]
+      responses:
+        '200':
+          description: 文件夹列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  owner: { type: string }
+                  mailboxes:
+                    type: array
+                    items: { $ref: '#/components/schemas/MailboxSummary' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /api/v1/messages:
+    get:
+      tags: [mail]
+      summary: 列出邮件元数据（最新在前）
+      security: [{ bearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Mailbox'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: 邮件列表
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  mailbox: { type: string }
+                  limit: { type: integer }
+                  messages:
+                    type: array
+                    items: { $ref: '#/components/schemas/MessageSummary' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+    post:
+      tags: [mail]
+      summary: 发信（multipart；落 outbound_queue）
+      x-anymail-status: planned
+      security: [{ bearer: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [from, to]
+              properties:
+                from: { type: string }
+                to:
+                  type: array
+                  items: { type: string }
+                subject: { type: string }
+                text: { type: string }
+                html: { type: string }
+                attachments:
+                  type: array
+                  items: { type: string, format: binary }
+      responses:
+        '202':
+          description: 已入队
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  batch_id: { type: string }
+                  recipients: { type: integer }
+                  queued_at: { type: string, format: date-time }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '409': { description: 幂等冲突 }
+        '422': { description: INVALID_MAIL }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /api/v1/messages/{id}:
+    get:
+      tags: [mail]
+      summary: 邮件详情
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 详情
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MessageSummary' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /api/v1/messages/{id}/raw:
+    get:
+      tags: [mail]
+      summary: 原始 RFC 5322 报文
+      security: [{ bearer: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: integer, format: int64 }
+      responses:
+        '200':
+          description: 原始报文
+          content:
+            message/rfc822:
+              schema: { type: string, format: binary }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+  /api/v1/events:
+    get:
+      tags: [mail]
+      summary: 新邮件 SSE 订阅
+      x-anymail-status: planned
+      security: [{ bearer: [] }]
+      responses:
+        '200':
+          description: text/event-stream
+          content:
+            text/event-stream:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+  /_ops/metrics:
+    get:
+      tags: [ops]
+      summary: Prometheus 指标（仅回环 / admin token）
+      security: [{ bearer: [] }]
+      responses:
+        '200':
+          description: text/plain Prometheus
+          content:
+            text/plain:
+              schema: { type: string }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /_ops/config:
+    get:
+      tags: [ops]
+      summary: 脱敏配置（token / 私钥 / 密码为 ***）
+      security: [{ bearer: [] }]
+      responses:
+        '200':
+          description: 配置快照
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+  /_ops/queue/retry:
+    post:
+      tags: [ops]
+      summary: 将 dead 队列行重新入队
+      security: [{ bearer: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                limit: { type: integer, minimum: 1, maximum: 10000, default: 100 }
+      responses:
+        '200':
+          description: 已重新入队的行数
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { retried: { type: integer } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+  /_ops/queue/purge:
+    post:
+      tags: [ops]
+      summary: 删除全部 dead 队列行
+      security: [{ bearer: [] }]
+      responses:
+        '200':
+          description: 已删除的行数
+          content:
+            application/json:
+              schema:
+                type: object
+                properties: { purged: { type: integer } }
+        '401': { $ref: '#/components/responses/Unauthenticated' }

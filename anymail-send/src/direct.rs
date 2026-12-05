@@ -20,7 +20,7 @@ use mail_auth::common::crypto::{RsaKey, Sha256};
 use mail_auth::common::headers::HeaderWriter;
 use mail_auth::dkim::{Canonicalization, DkimSigner, Done};
 
-use crate::{Mail, Receipt, SendError};
+use crate::{Mail, Receipt, SendError, SendMeta};
 
 /// Headers covered by a raw-message DKIM signature. Missing headers are
 /// skipped by the signer (RFC 6376 §3.4).
@@ -189,6 +189,15 @@ impl Sender {
 
     /// Unified send entry point (same signature as the DirectMail backend).
     pub async fn send(&self, mail: &Mail) -> Result<Receipt, SendError> {
+        self.send_with_meta(mail, &SendMeta::default()).await
+    }
+
+    /// Sends a structured mail; the direct backend has no sidecar metadata.
+    pub async fn send_with_meta(
+        &self,
+        mail: &Mail,
+        _meta: &SendMeta,
+    ) -> Result<Receipt, SendError> {
         mail.validate()?;
 
         // 1. Build and DKIM-sign the RFC 5322 message once.
@@ -222,6 +231,7 @@ impl Sender {
         from: &str,
         to: &[String],
         raw: &[u8],
+        _meta: &SendMeta,
     ) -> Result<Receipt, SendError> {
         if from.is_empty() || !from.contains('@') {
             return Err(SendError::InvalidMail(format!(
@@ -298,14 +308,28 @@ impl Sender {
         message.extend_from_slice(b"\r\n");
         message.extend_from_slice(body);
 
+        // The authenticated identity owns the message: the visible From must
+        // not point at a different domain or a signed message would let one
+        // user spoof another domain. Submission enforces this at DATA time;
+        // this check also covers queue rows from other entry points.
+        let authenticated_domain = domain_of(envelope_from);
+        if let Some(from_domain) = header_from_domain(&normalized) {
+            if !from_domain.eq_ignore_ascii_case(&authenticated_domain) {
+                return Err(SendError::InvalidMail(format!(
+                    "From domain {from_domain:?} does not match the authenticated domain {authenticated_domain:?}"
+                )));
+            }
+        }
+
         match &self.inner.dkim_key {
             Some(key) => {
-                // Prefer the visible From domain for DKIM `d=` so the
-                // signature aligns with DMARC; fall back to the envelope
-                // sender when the header is missing or unparseable.
-                let from_domain =
-                    header_from_domain(&normalized).unwrap_or_else(|| domain_of(envelope_from));
-                let domain = key.domain.clone().unwrap_or(from_domain);
+                // Sign with the authenticated domain, never with an arbitrary
+                // visible From domain (P0-2). An explicit `dkim_domain` still
+                // pins the key's domain for operators with a dedicated signer.
+                let domain = key
+                    .domain
+                    .clone()
+                    .unwrap_or_else(|| authenticated_domain.clone());
                 let signer = key.raw(&domain)?;
                 let signature = signer
                     .sign(&message)
@@ -910,7 +934,7 @@ mod tests {
     }
 
     #[test]
-    fn dkim_domain_defaults_to_the_from_domain() {
+    fn dkim_domain_defaults_to_the_authenticated_domain() {
         use rsa::pkcs1::EncodeRsaPrivateKey;
         use rsa::RsaPrivateKey;
 
@@ -930,18 +954,36 @@ mod tests {
         })
         .expect("sender");
 
-        // Envelope sender differs from the visible From domain; `d=` must
-        // align with the From header, not with HELO or the envelope.
         let prepared = sender
             .prepare_raw(
-                b"From: Alice <alice@sub.example.org>\r\nTo: bob@remote.test\r\nSubject: raw\r\n\r\nbody\r\n",
+                b"From: Alice <alice@example.com>\r\nTo: bob@remote.test\r\nSubject: raw\r\n\r\nbody\r\n",
                 "alice@example.com",
             )
             .expect("prepare");
         let text = String::from_utf8(prepared).expect("utf8");
-        assert!(text.contains("d=sub.example.org"), "{text}");
+        assert!(text.contains("d=example.com"), "{text}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prepare_raw_rejects_a_forged_from_domain() {
+        let sender = Sender::from_config(DirectConfig {
+            dkim_selector: None,
+            dkim_key_path: None,
+            ..Default::default()
+        })
+        .expect("sender");
+
+        // The envelope is the authenticated identity; a different visible
+        // From domain must never make it into a signed message.
+        let err = sender
+            .prepare_raw(
+                b"From: ceo@other.example.org\r\nTo: bob@remote.test\r\nSubject: raw\r\n\r\nbody\r\n",
+                "alice@example.com",
+            )
+            .expect_err("mismatched From must fail");
+        assert!(matches!(err, SendError::InvalidMail(_)), "{err}");
     }
 
     #[tokio::test]
@@ -954,17 +996,29 @@ mod tests {
         .expect("sender");
         assert!(matches!(
             sender
-                .send_raw("not-an-address", &["bob@example.com".into()], b"x")
+                .send_raw(
+                    "not-an-address",
+                    &["bob@example.com".into()],
+                    b"x",
+                    &SendMeta::default()
+                )
                 .await,
             Err(SendError::InvalidMail(_))
         ));
         assert!(matches!(
-            sender.send_raw("alice@example.com", &[], b"x").await,
+            sender
+                .send_raw("alice@example.com", &[], b"x", &SendMeta::default())
+                .await,
             Err(SendError::InvalidMail(_))
         ));
         assert!(matches!(
             sender
-                .send_raw("alice@example.com", &["not-an-address".into()], b"x")
+                .send_raw(
+                    "alice@example.com",
+                    &["not-an-address".into()],
+                    b"x",
+                    &SendMeta::default()
+                )
                 .await,
             Err(SendError::InvalidMail(_))
         ));

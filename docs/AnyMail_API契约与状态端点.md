@@ -3,7 +3,9 @@
 > 状态：**拟定（v0.1 草案）**
 > 基线：`Ink-dark/AnyMail` HEAD `9f8e181`（2026-12-05 23:06 CST）
 > 约束来源：Rust 为唯一事实源；Node 仅作前端壳，可抽静态站 / 改桌面应用；允许脚本直接调 API 跑；必须保留 SMTP / IMAP / POP3 供第三方客户端直连。
-> 已实现基线：仅 `:9100` 上的 `/healthz` 与 `/metrics`（默认 `0.0.0.0`，无鉴权）。本文所有 `/api/v1/*` 与 `/status/*` 均为**待实现**。
+> 已实现：`/status/live|ready|startup|summary`、`/healthz` 别名、`/_ops/metrics|config|queue/retry|queue/purge`，以及只读 `/api/v1/mailboxes`、`/api/v1/messages`、`/api/v1/messages/{id}`、`/api/v1/messages/{id}/raw`（服务令牌 + scope，见 `docs/openapi.yaml`）。`POST /api/v1/messages` 与 `/api/v1/events` 仍为**待实现**。
+>
+> 端口：`[api].listen`（默认 `127.0.0.1:8080`）承载 `/status/*` 与 `/api/v1/*`；`[metrics].listen`（默认 `127.0.0.1:9100`）只挂 `/_ops/*`。
 
 ---
 

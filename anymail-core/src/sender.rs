@@ -33,6 +33,7 @@ pub fn build_sender(config: &AnyMailConfig) -> Result<Sender, SendError> {
             service_url: dm.service_url.clone(),
             token: dm.token.clone(),
             from_alias: dm.from_alias.clone(),
+            region: dm.region.clone(),
             timeout: Duration::from_secs(dm.timeout_secs.max(1)),
         })
     }

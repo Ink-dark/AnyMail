@@ -18,6 +18,7 @@ pub struct AnyMailConfig {
     pub imap: ImapConfig,
     pub store: StoreConfig,
     pub queue: QueueConfig,
+    pub api: ApiConfig,
     pub metrics: MetricsConfig,
     pub security: SecurityConfig,
 }
@@ -80,6 +81,20 @@ impl AnyMailConfig {
                     "[send.directmail].service_url must be an http(s) URL, got {url:?}"
                 )));
             }
+            // The sidecar fails closed without a token; catch the mistake at
+            // startup instead of on the first outbound message.
+            let token = self
+                .send
+                .directmail
+                .token
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default();
+            if token.is_empty() {
+                return Err(ConfigError::Semantic(
+                    "[send.directmail].token must be set when backend = \"directmail\"".into(),
+                ));
+            }
         }
 
         if self.server.listen.parse::<std::net::SocketAddr>().is_err() {
@@ -110,6 +125,53 @@ impl AnyMailConfig {
                 "invalid [metrics].listen {:?}",
                 self.metrics.listen
             )));
+        }
+        if self.api.listen.parse::<std::net::SocketAddr>().is_err() {
+            return Err(ConfigError::Semantic(format!(
+                "invalid [api].listen {:?}",
+                self.api.listen
+            )));
+        }
+        // Same port on any interface would collide at bind time; keep the two
+        // listeners unambiguous instead of relying on bind-order luck.
+        let api_port = self.api.listen.rsplit_once(':').map(|(_, port)| port);
+        let metrics_port = self.metrics.listen.rsplit_once(':').map(|(_, port)| port);
+        if api_port.is_some() && api_port == metrics_port {
+            return Err(ConfigError::Semantic(
+                "[api].listen and [metrics].listen must use different ports: one serves \
+                 /status and the business API, the other serves /_ops"
+                    .into(),
+            ));
+        }
+        if self.api.status_rate_limit_per_min == 0 {
+            return Err(ConfigError::Semantic(
+                "[api].status_rate_limit_per_min must be > 0".into(),
+            ));
+        }
+        for (index, token) in self.api.service_tokens.iter().enumerate() {
+            if token.token.trim().is_empty() {
+                return Err(ConfigError::Semantic(format!(
+                    "[api].service_tokens[{index}].token must not be empty"
+                )));
+            }
+            if !token.account.contains('@') {
+                return Err(ConfigError::Semantic(format!(
+                    "[api].service_tokens[{index}].account {:?} is not an email address",
+                    token.account
+                )));
+            }
+            if token.scopes.is_empty() {
+                return Err(ConfigError::Semantic(format!(
+                    "[api].service_tokens[{index}].scopes must list at least one scope"
+                )));
+            }
+            for scope in &token.scopes {
+                if !KNOWN_SCOPES.contains(&scope.as_str()) {
+                    return Err(ConfigError::Semantic(format!(
+                        "[api].service_tokens[{index}].scopes contains unknown scope {scope:?}"
+                    )));
+                }
+            }
         }
         if self
             .submission
@@ -273,20 +335,23 @@ impl Default for DirectSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DirectMailSection {
-    /// Relay endpoint, e.g. `http://127.0.0.1:8081/send`.
+    /// Relay endpoint, e.g. `http://127.0.0.1:8081/v1/send`.
     pub service_url: String,
-    /// Optional bearer token; must match `RELAY_TOKEN` in the service.
+    /// Bearer token; must match `RELAY_TOKEN` in the service (required).
     pub token: Option<String>,
     pub from_alias: Option<String>,
+    /// DirectMail region forwarded with each request.
+    pub region: Option<String>,
     pub timeout_secs: u64,
 }
 
 impl Default for DirectMailSection {
     fn default() -> Self {
         Self {
-            service_url: "http://127.0.0.1:8081/send".into(),
+            service_url: "http://127.0.0.1:8081/v1/send".into(),
             token: None,
             from_alias: Some("noreply".into()),
+            region: None,
             timeout_secs: 30,
         }
     }
@@ -470,18 +535,63 @@ impl Default for SecurityConfig {
     }
 }
 
-/// `[metrics]`
+/// `[api]` — public HTTP surface: `/status/*` and the future `/api/v1/*`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApiConfig {
+    /// Address for `/status/*` and `/api/v1/*`. Bind it behind the reverse
+    /// proxy; it exposes no write access on its own.
+    pub listen: String,
+    /// Bearer token required by `/_ops/*`. When unset, `/_ops` only accepts
+    /// loopback peers (defence in depth on top of the `127.0.0.1` bind).
+    pub admin_token: Option<String>,
+    /// Anonymous `/status/*` requests allowed per minute and source IP.
+    pub status_rate_limit_per_min: u32,
+    /// Service accounts usable as `Authorization: Bearer <token>`. Keep this
+    /// file at mode 0600: the tokens are stored verbatim, like `admin_token`.
+    #[serde(default)]
+    pub service_tokens: Vec<ServiceTokenConfig>,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:8080".into(),
+            admin_token: None,
+            status_rate_limit_per_min: 10,
+            service_tokens: Vec::new(),
+        }
+    }
+}
+
+/// One service account for the business API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceTokenConfig {
+    /// Bearer token presented by scripts / desktop clients.
+    pub token: String,
+    /// Mailbox account this token acts as; also scopes mailbox ownership.
+    pub account: String,
+    /// Granted scopes, e.g. `["mail:read"]`.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+/// Scopes understood by the service-token authorizer.
+pub const KNOWN_SCOPES: &[&str] = &["mail:send", "mail:read", "stats:read", "account:manage"];
+
+/// `[metrics]` — loopback-only `/ _ops` surface.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetricsConfig {
-    /// Address for the `/healthz` and `/metrics` endpoints.
+    /// Address for the `/_ops/*` endpoints. Keep it on loopback (or a
+    /// private network) so metrics and admin actions are never public.
     pub listen: String,
 }
 
 impl Default for MetricsConfig {
     fn default() -> Self {
         Self {
-            listen: "0.0.0.0:9100".into(),
+            listen: "127.0.0.1:9100".into(),
         }
     }
 }
@@ -503,7 +613,8 @@ dkim_selector = "default"
 dkim_key_path = "/etc/anymail/dkim.key"
 
 [send.directmail]
-service_url = "http://127.0.0.1:8081/send"
+service_url = "http://127.0.0.1:8081/v1/send"
+token = "test-token"
 from_alias = "noreply"
 
 [smtp]
@@ -547,11 +658,64 @@ listen = "0.0.0.0:9100"
 
     #[test]
     fn defaults_roundtrip_without_sections() {
-        let cfg =
-            AnyMailConfig::from_toml_str("[smtp]\nlocal_domains = [\"a.test\"]\n").expect("valid");
+        // The directmail build needs its relay token (P0-3 fail-closed check).
+        let toml = if cfg!(feature = "backend-directmail") {
+            "[smtp]\nlocal_domains = [\"a.test\"]\n[send.directmail]\ntoken = \"t\"\n"
+        } else {
+            "[smtp]\nlocal_domains = [\"a.test\"]\n"
+        };
+        let cfg = AnyMailConfig::from_toml_str(toml).expect("valid");
         assert_eq!(cfg.queue.max_attempts, 8);
-        assert_eq!(cfg.metrics.listen, "0.0.0.0:9100");
+        assert_eq!(cfg.metrics.listen, "127.0.0.1:9100");
+        assert_eq!(cfg.api.listen, "127.0.0.1:8080");
+        assert_eq!(cfg.api.status_rate_limit_per_min, 10);
+        assert!(cfg.api.admin_token.is_none());
         assert_eq!(cfg.store.attachment_threshold, 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn rejects_conflicting_api_and_metrics_listeners() {
+        let raw = format!("{}\n[api]\nlisten = \"127.0.0.1:9100\"\n", sample());
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("shared port must fail");
+        assert!(matches!(err, ConfigError::Semantic(_)), "{err}");
+    }
+
+    #[test]
+    fn accepts_and_validates_service_tokens() {
+        let raw = format!(
+            "{}\n[[api.service_tokens]]\ntoken = \"abc\"\naccount = \"alice@example.com\"\nscopes = [\"mail:read\"]\n",
+            sample()
+        );
+        let cfg = AnyMailConfig::from_toml_str(&raw).expect("valid");
+        assert_eq!(cfg.api.service_tokens.len(), 1);
+        assert_eq!(cfg.api.service_tokens[0].scopes, vec!["mail:read"]);
+
+        let bad_scope = format!(
+            "{}\n[[api.service_tokens]]\ntoken = \"abc\"\naccount = \"alice@example.com\"\nscopes = [\"mail:delete\"]\n",
+            sample()
+        );
+        assert!(AnyMailConfig::from_toml_str(&bad_scope).is_err());
+
+        let bad_account = format!(
+            "{}\n[[api.service_tokens]]\ntoken = \"abc\"\naccount = \"alice\"\nscopes = [\"mail:read\"]\n",
+            sample()
+        );
+        assert!(AnyMailConfig::from_toml_str(&bad_account).is_err());
+    }
+
+    #[test]
+    fn rejects_zero_status_rate_limit() {
+        let raw = format!("{}\n[api]\nstatus_rate_limit_per_min = 0\n", sample());
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("zero limit must fail");
+        assert!(matches!(err, ConfigError::Semantic(_)), "{err}");
+    }
+
+    #[cfg(feature = "backend-directmail")]
+    #[test]
+    fn directmail_requires_a_relay_token() {
+        let err = AnyMailConfig::from_toml_str("[send]\nbackend = \"directmail\"\n")
+            .expect_err("missing token must fail");
+        assert!(matches!(err, ConfigError::Semantic(_)), "{err}");
     }
 
     #[test]

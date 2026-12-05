@@ -11,9 +11,9 @@ pub mod sender;
 pub mod throttle;
 
 pub use config::{
-    AnyMailConfig, ConfigError, DirectMailSection, DirectSection, ImapConfig, MetricsConfig,
-    QueueConfig, SecurityConfig, SendBackend, SendConfig, ServerConfig, SmtpConfig, StoreConfig,
-    SubmissionConfig,
+    AnyMailConfig, ApiConfig, ConfigError, DirectMailSection, DirectSection, ImapConfig,
+    MetricsConfig, QueueConfig, SecurityConfig, SendBackend, SendConfig, ServerConfig,
+    ServiceTokenConfig, SmtpConfig, StoreConfig, SubmissionConfig, KNOWN_SCOPES,
 };
 pub use queue::{
     OutboundQueue, QueueError, QueueItem, QueuePayload, QueueStats, QueueStatus, QueueWorker,

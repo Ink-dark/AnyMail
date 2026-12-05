@@ -17,7 +17,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anymail_core::config::{QueueConfig, SmtpConfig, StoreConfig};
-use anymail_core::queue::{MailTransport, OutboundQueue, QueuePayload, QueueStats, QueueWorker};
+use anymail_core::queue::{
+    MailTransport, OutboundQueue, QueueItem, QueuePayload, QueueStats, QueueWorker,
+};
 use anymail_core::{LoginThrottle, Mail, Receipt};
 use anymail_imap::{ImapContext, ImapOptions, ImapServer};
 use anymail_send::SendError;
@@ -256,12 +258,12 @@ fn retryable_error() -> SendError {
 }
 
 impl MailTransport for RecordingTransport {
-    async fn deliver(&self, payload: &QueuePayload) -> Result<Receipt, SendError> {
+    async fn deliver(&self, item: &QueueItem) -> Result<Receipt, SendError> {
         self.attempts.fetch_add(1, Ordering::Relaxed);
         if self.fail_retryable {
             return Err(retryable_error());
         }
-        self.delivered.lock().unwrap().push(payload.clone());
+        self.delivered.lock().unwrap().push(item.payload.clone());
         Ok(Receipt {
             backend: "test",
             ..Receipt::default()
@@ -716,6 +718,9 @@ helo_domain = "mail.example.com"
 
 [send]
 backend = "{backend}"
+
+[send.directmail]
+token = "test-token"
 
 [smtp]
 local_domains = ["example.com"]

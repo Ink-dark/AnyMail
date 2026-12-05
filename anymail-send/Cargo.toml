@@ -17,7 +17,14 @@ backend-direct = [
     "dep:mail-auth",
 ]
 # DirectMail via the specialized Python service in `services/directmail`.
-backend-directmail = ["dep:tokio", "dep:reqwest", "dep:serde_json", "dep:base64"]
+backend-directmail = [
+    "dep:tokio",
+    "dep:reqwest",
+    "dep:serde_json",
+    "dep:base64",
+    "dep:lettre",
+    "dep:uuid",
+]
 
 [dependencies]
 thiserror = { workspace = true }

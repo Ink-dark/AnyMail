@@ -10,6 +10,33 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{mailbox_dir, StoreError, StoreResult};
 
+/// Validates one IMAP folder path and returns its Maildir++ directory name.
+///
+/// `Archive/2025` becomes `.Archive.2025`. Empty hierarchy levels and the
+/// literal `.`/`..` levels are rejected: a folder of `.` would otherwise
+/// produce `..` and resolve to the account's parent directory.
+pub fn folder_maildir_name(folder: &str) -> StoreResult<String> {
+    if folder.is_empty() {
+        return Err(StoreError::InvalidFolder(folder.to_string()));
+    }
+    let mut name = String::with_capacity(folder.len() + 1);
+    name.push('.');
+    for (index, segment) in folder.split('/').enumerate() {
+        if !is_valid_folder_segment(segment) {
+            return Err(StoreError::InvalidFolder(folder.to_string()));
+        }
+        if index > 0 {
+            name.push('.');
+        }
+        name.push_str(segment);
+    }
+    Ok(name)
+}
+
+fn is_valid_folder_segment(segment: &str) -> bool {
+    !segment.is_empty() && segment != "." && segment != ".." && !segment.contains('\0')
+}
+
 /// Writes messages into a maildir tree rooted at `root`.
 pub struct MaildirWriter {
     root: PathBuf,
@@ -57,19 +84,34 @@ impl MaildirWriter {
     /// `folder` is the IMAP path relative to the account (e.g. `Archive/2025`);
     /// `None` is the INBOX itself. Folders use the Maildir++ convention: a
     /// leading dot and `.` as the hierarchy separator.
-    pub fn folder_dir(&self, mailbox: &str, folder: Option<&str>) -> PathBuf {
+    ///
+    /// The folder path is validated first: every hierarchy level must be a
+    /// non-empty component that is neither `.` nor `..`, so a crafted name
+    /// such as `.` cannot resolve to the account's parent directory.
+    pub fn folder_dir(&self, mailbox: &str, folder: Option<&str>) -> StoreResult<PathBuf> {
         let base = mailbox_dir(&self.root, mailbox);
-        match folder.filter(|f| !f.is_empty()) {
-            Some(folder) => base.join(format!(".{}", folder.replace('/', "."))),
-            None => base,
+        match folder {
+            None => Ok(base),
+            Some(folder) => Ok(base.join(folder_maildir_name(folder)?)),
         }
     }
 
     /// Creates the triplet for `folder` and returns its directory.
     pub fn ensure_folder(&self, mailbox: &str, folder: Option<&str>) -> StoreResult<PathBuf> {
-        let dir = self.folder_dir(mailbox, folder);
+        let dir = self.folder_dir(mailbox, folder)?;
         for sub in ["tmp", "new", "cur"] {
             std::fs::create_dir_all(dir.join(sub))?;
+        }
+        // Defense in depth: after the directories exist, the canonical path
+        // must still be inside the account directory (catches symlinks and
+        // any validation gap in `folder_dir`).
+        let base = mailbox_dir(&self.root, mailbox);
+        let canonical_dir = dir.canonicalize()?;
+        let canonical_base = base.canonicalize()?;
+        if !canonical_dir.starts_with(&canonical_base) {
+            return Err(StoreError::InvalidFolder(
+                folder.unwrap_or_default().to_string(),
+            ));
         }
         Ok(dir)
     }
@@ -180,6 +222,43 @@ mod tests {
         paths.sort();
         paths.dedup();
         assert_eq!(paths.len(), 8);
+    }
+
+    #[test]
+    fn folder_names_are_validated_per_level() {
+        assert_eq!(
+            folder_maildir_name("Archive/2025").unwrap(),
+            ".Archive.2025"
+        );
+        for bad in [".", "..", "/", "a//b", "a/.", "a/../b", "./a", ""] {
+            assert!(
+                matches!(folder_maildir_name(bad), Err(StoreError::InvalidFolder(_))),
+                "{bad:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn traversal_folder_cannot_escape_the_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let maildir = MaildirWriter::new(dir.path());
+        let account = dir.path().join("example.com/alice");
+        std::fs::create_dir_all(&account).unwrap();
+        let victim = dir.path().join("example.com/bob");
+        std::fs::create_dir_all(victim.join("new")).unwrap();
+
+        for bad in [".", "..", "a/../../b"] {
+            let err = maildir.folder_dir("alice@example.com", Some(bad));
+            assert!(err.is_err(), "{bad:?} must not resolve");
+            assert!(maildir
+                .ensure_folder("alice@example.com", Some(bad))
+                .is_err());
+            assert!(maildir
+                .deliver_to("alice@example.com", Some(bad), b"x")
+                .is_err());
+        }
+        // The sibling account directory was untouched.
+        assert!(victim.join("new").is_dir());
     }
 
     #[test]

@@ -672,6 +672,9 @@ where
         if name.eq_ignore_ascii_case("INBOX") {
             return self.tagged_no(tag, "INBOX already exists").await;
         }
+        if anymail_store::maildir::folder_maildir_name(&name).is_err() {
+            return self.tagged_no(tag, "[CANNOT] Invalid mailbox name").await;
+        }
         let key = mailbox_key(account, &name);
         if ctx.db.create_mailbox(&key).map_err(store_err)? {
             let folder = folder_name(account, &key);
@@ -698,6 +701,9 @@ where
         if name.eq_ignore_ascii_case("INBOX") {
             return self.tagged_no(tag, "Cannot delete INBOX").await;
         }
+        if anymail_store::maildir::folder_maildir_name(&name).is_err() {
+            return self.tagged_no(tag, "[CANNOT] Invalid mailbox name").await;
+        }
         let Some(key) = resolve(ctx, account, &name).map_err(store_err)? else {
             return self.tagged_no(tag, "[NONEXISTENT] No such mailbox").await;
         };
@@ -706,8 +712,11 @@ where
             let _ = std::fs::remove_file(path);
         }
         let folder = folder_name(account, &key);
-        if folder.is_some() {
-            let dir = ctx.maildir.folder_dir(account, folder.as_deref());
+        if let Some(folder) = folder {
+            let dir = ctx
+                .maildir
+                .folder_dir(account, Some(&folder))
+                .map_err(store_err)?;
             let _ = std::fs::remove_dir_all(dir);
         }
         self.tagged_ok(tag, "DELETE completed").await
@@ -729,6 +738,11 @@ where
         if from.eq_ignore_ascii_case("INBOX") {
             return self.tagged_no(tag, "Cannot rename INBOX").await;
         }
+        if anymail_store::maildir::folder_maildir_name(&from).is_err()
+            || anymail_store::maildir::folder_maildir_name(&to).is_err()
+        {
+            return self.tagged_no(tag, "[CANNOT] Invalid mailbox name").await;
+        }
         let Some(from_key) = resolve(ctx, account, &from).map_err(store_err)? else {
             return self.tagged_no(tag, "[NONEXISTENT] No such mailbox").await;
         };
@@ -741,8 +755,14 @@ where
 
         let from_folder = folder_name(account, &from_key);
         let to_folder = folder_name(account, &to_key);
-        let old_dir = ctx.maildir.folder_dir(account, from_folder.as_deref());
-        let new_dir = ctx.maildir.folder_dir(account, to_folder.as_deref());
+        let old_dir = ctx
+            .maildir
+            .folder_dir(account, from_folder.as_deref())
+            .map_err(store_err)?;
+        let new_dir = ctx
+            .maildir
+            .folder_dir(account, to_folder.as_deref())
+            .map_err(store_err)?;
         if old_dir.exists() {
             if let Some(parent) = new_dir.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -2094,6 +2114,45 @@ mod tests {
             !lines.iter().any(|line| line.contains("Saved")),
             "{lines:?}"
         );
+        assert_eq!(h.close().await, ImapOutcome::Done);
+    }
+
+    #[tokio::test]
+    async fn folder_traversal_is_rejected() {
+        let setup = Setup::new();
+        // A sibling account inside the same domain; a `.` folder would
+        // resolve to the domain directory and wipe this out.
+        let victim = setup.dir.path().join("example.com/bob");
+        std::fs::create_dir_all(victim.join("new")).unwrap();
+
+        let mut h = setup.connection();
+        h.read_line().await;
+        h.login().await;
+
+        for line in ["a2 CREATE .", "a3 DELETE .", "a4 RENAME . escaped"] {
+            let tag = line.split(' ').next().unwrap();
+            let lines = h.command(line).await;
+            assert!(
+                lines.last().unwrap().starts_with(&format!("{tag} NO")),
+                "{lines:?}"
+            );
+            assert!(
+                lines.last().unwrap().contains("[CANNOT]"),
+                "expected a permission-style rejection: {lines:?}"
+            );
+        }
+
+        let lines = h.command("a5 CREATE Archive").await;
+        assert!(lines.last().unwrap().starts_with("a5 OK"), "{lines:?}");
+        let lines = h.command("a6 RENAME Archive .").await;
+        assert!(lines.last().unwrap().starts_with("a6 NO"), "{lines:?}");
+        let lines = h.command("a7 LIST \"\" \"*\"").await;
+        assert!(
+            lines.iter().any(|line| line.contains("\"Archive\"")),
+            "{lines:?}"
+        );
+
+        assert!(victim.join("new").is_dir(), "sibling account was touched");
         assert_eq!(h.close().await, ImapOutcome::Done);
     }
 

@@ -7,13 +7,11 @@
 //! * `send` — send one message through the compiled backend (M1 check).
 //! * `accounts` — manage local mailboxes.
 
-mod metrics;
-mod serve;
-
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use anymail::serve;
 use anymail_core::{build_sender, AnyMailConfig, Mail};
 use anymail_store::Database;
 use argon2::password_hash::SaltString;
