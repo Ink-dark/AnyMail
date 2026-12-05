@@ -74,6 +74,10 @@ fn enqueue_bounce_tx(
     Ok(Some(batch_id))
 }
 
+/// Schema version stored in `PRAGMA user_version`. Bump whenever a step is
+/// appended to [`Database::migrate`]; downgrades are refused at startup.
+pub const SCHEMA_VERSION: i64 = 1;
+
 /// Case-insensitive membership test for a space-separated IMAP flag list.
 fn has_flag(flags: &str, wanted: &str) -> bool {
     flags
@@ -177,8 +181,26 @@ impl Database {
         Ok(db)
     }
 
+    /// Current schema version recorded in the database file.
+    pub fn schema_version(&self) -> StoreResult<i64> {
+        let conn = self.lock();
+        Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
     fn migrate(&self) -> StoreResult<()> {
         let conn = self.lock();
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current > SCHEMA_VERSION {
+            return Err(StoreError::Other(format!(
+                "database schema version {current} is newer than this binary supports \
+                 ({SCHEMA_VERSION}); refusing to start"
+            )));
+        }
+        if current >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        // Step 1 / base schema. `IF NOT EXISTS` keeps this safe for databases
+        // created before versioning was introduced.
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS messages (
@@ -262,7 +284,71 @@ impl Database {
         ensure_column(&conn, "outbound_queue", "blob_id", "INTEGER")?;
         ensure_column(&conn, "outbound_queue", "envelope_from", "TEXT")?;
         ensure_column(&conn, "outbound_queue", "recipient", "TEXT")?;
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tracing::info!(
+            from = current,
+            to = SCHEMA_VERSION,
+            "database schema migrated"
+        );
         Ok(())
+    }
+
+    /// Runs SQLite's integrity check. Returns an error describing the first
+    /// problem instead of silently serving a corrupt database.
+    pub fn integrity_check(&self) -> StoreResult<()> {
+        let conn = self.lock();
+        let result: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if result.eq_ignore_ascii_case("ok") {
+            Ok(())
+        } else {
+            Err(StoreError::Other(format!(
+                "SQLite integrity check failed: {result}"
+            )))
+        }
+    }
+
+    /// Writes a consistent online snapshot of the database to `dest`.
+    ///
+    /// `VACUUM INTO` produces a single-file copy without blocking writers, so
+    /// it is safe to run on a live server. Existing targets are refused to
+    /// avoid overwriting a previous backup by accident.
+    pub fn backup_to(&self, dest: impl AsRef<Path>) -> StoreResult<()> {
+        let dest = dest.as_ref();
+        if dest.exists() {
+            return Err(StoreError::Other(format!(
+                "backup target already exists: {}",
+                dest.display()
+            )));
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let dest_str = dest.to_str().ok_or_else(|| {
+            StoreError::Other(format!(
+                "backup path is not valid UTF-8: {}",
+                dest.display()
+            ))
+        })?;
+        let conn = self.lock();
+        conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        Ok(())
+    }
+
+    /// Every stored message, oldest first. Used by `anymail verify` and
+    /// backup manifests; not on the serving hot path.
+    pub fn all_messages(&self) -> StoreResult<Vec<StoredMessage>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, mailbox, sender, subject, message_id, maildir_path, size, spf, dkim, dmarc,
+                    attachments, received_at
+             FROM messages ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_message)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -1248,6 +1334,48 @@ mod tests {
             text: Some("body".into()),
             html: None,
         }
+    }
+
+    fn sample_received() -> ReceivedMessage {
+        ReceivedMessage {
+            mailbox: "alice@example.com".into(),
+            sender: "bob@remote.org".into(),
+            subject: "backup".into(),
+            message_id: Some("<backup@remote.org>".into()),
+            maildir_path: "/var/mail/example.com/alice/new/1".into(),
+            size: 10,
+            spf: None,
+            dkim: None,
+            dmarc: None,
+            attachments: Vec::new(),
+            received_at: now(),
+        }
+    }
+
+    #[test]
+    fn schema_version_is_recorded_and_databases_are_verified() {
+        let db = db();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        db.integrity_check().unwrap();
+    }
+
+    #[test]
+    fn backup_produces_an_openable_snapshot_and_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db();
+        db.insert_message(&sample_received()).unwrap();
+
+        let dest = dir.path().join("snapshot.db");
+        db.backup_to(&dest).unwrap();
+        assert!(dest.is_file());
+        assert!(
+            db.backup_to(&dest).is_err(),
+            "an existing backup must not be overwritten"
+        );
+
+        let restored = Database::open(&dest).unwrap();
+        assert_eq!(restored.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(restored.all_messages().unwrap().len(), 1);
     }
 
     #[test]

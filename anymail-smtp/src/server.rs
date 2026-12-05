@@ -67,7 +67,7 @@ pub struct SmtpServer {
     ctx: Arc<SessionContext>,
     tls: Option<TlsAcceptor>,
     max_connections: usize,
-    per_ip: Arc<IpConcurrency>,
+    per_ip: IpConcurrency,
     rejections: RejectionCounter,
 }
 
@@ -84,19 +84,21 @@ impl SmtpServer {
             ctx,
             tls,
             max_connections: 256,
-            per_ip: IpConcurrency::new(20),
+            per_ip: IpConcurrency::new(0),
             rejections: RejectionCounter::default(),
         })
     }
 
-    /// Applies the `[smtp]` concurrency limits.
+    /// Applies the configured global and per-IP connection caps.
     pub fn with_connection_limits(mut self, max_connections: usize, per_ip: usize) -> Self {
-        self.max_connections = max_connections.max(1);
+        if max_connections > 0 {
+            self.max_connections = max_connections;
+        }
         self.per_ip = IpConcurrency::new(per_ip);
         self
     }
 
-    /// Shares a process-wide rejection counter with the metrics layer.
+    /// Shares the rejection counter with the metrics registry.
     pub fn with_rejections(mut self, rejections: RejectionCounter) -> Self {
         self.rejections = rejections;
         self
@@ -131,11 +133,16 @@ impl SmtpServer {
                         }
                     };
                     let Some(slot) = self.per_ip.try_acquire(peer.ip()) else {
-                        self.rejections.inc();
-                        tracing::warn!(peer = %peer, "rejecting SMTP connection: per-IP limit");
+                        self.rejections.record();
+                        tracing::warn!(
+                            peer = %peer,
+                            "rejecting SMTP connection: per-IP limit reached"
+                        );
                         let mut stream = stream;
                         let _ = stream
-                            .write_all(b"421 4.7.0 Too many concurrent connections\r\n")
+                            .write_all(
+                                b"421 4.7.0 Too many connections from your address\r\n",
+                            )
                             .await;
                         let _ = stream.shutdown().await;
                         continue;
@@ -144,10 +151,10 @@ impl SmtpServer {
                     let tls = self.tls.clone();
                     let permits = Arc::clone(&permits);
                     sessions.spawn(async move {
-                        let _slot = slot;
                         let Ok(_permit) = permits.acquire_owned().await else {
                             return;
                         };
+                        let _slot = slot;
                         serve_connection(stream, peer, ctx, tls).await;
                     });
                 }

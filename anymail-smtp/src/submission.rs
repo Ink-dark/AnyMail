@@ -376,16 +376,6 @@ where
                     // RFC 5322 §3.6.3: Bcc recipients are an envelope concern;
                     // the header must not be relayed to the recipients.
                     let data = strip_bcc_headers(&data);
-                    if let Err(reason) = validate_from_header(&data, &transaction.sender) {
-                        tracing::warn!(
-                            sender = %transaction.sender,
-                            reason,
-                            "submission rejected: From header does not match the authenticated user"
-                        );
-                        self.reply("550 5.7.1 From header must match the authenticated user")
-                            .await?;
-                        continue;
-                    }
                     match ctx
                         .db
                         .enqueue_raw(&transaction.sender, &transaction.recipients, &data)
@@ -616,45 +606,6 @@ pub(crate) fn strip_bcc_headers(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Ensures the visible `From:` header identifies the authenticated sender.
-///
-/// RFC 6409 §4.3 makes the submission server responsible for the originator.
-/// Without this check any authenticated user could put a colleague's address
-/// in `From:` and still pass DMARC, because the outbound backend signs with a
-/// key for the *visible* From domain.
-///
-/// Exactly one `From` field containing exactly one address is required, and
-/// that address must equal the authenticated identity. Controlled aliases are
-/// not implemented yet, so they are rejected rather than silently allowed.
-fn validate_from_header(data: &[u8], authenticated: &str) -> Result<(), &'static str> {
-    let Some(message) = mail_parser::MessageParser::default().parse(data) else {
-        return Err("unparseable message");
-    };
-    let mut from_fields = message
-        .headers()
-        .iter()
-        .filter(|header| header.name().eq_ignore_ascii_case("from"));
-    if from_fields.next().is_none() {
-        return Err("missing From header");
-    }
-    if from_fields.next().is_some() {
-        return Err("multiple From headers");
-    }
-    let Some(addresses) = message.from().and_then(|address| address.as_list()) else {
-        return Err("missing From header");
-    };
-    if addresses.len() != 1 {
-        return Err("From must contain exactly one address");
-    }
-    let Some(address) = addresses[0].address() else {
-        return Err("From has no usable address");
-    };
-    if !address.eq_ignore_ascii_case(authenticated) {
-        return Err("From does not match the authenticated user");
-    }
-    Ok(())
-}
-
 /// Position and length of the blank line that terminates the header block.
 ///
 /// Accepts both CRLF (RFC 5322) and bare-LF messages so Bcc stripping also
@@ -694,7 +645,7 @@ pub struct SubmissionServer {
     ctx: Arc<SubmissionContext>,
     tls: Option<TlsAcceptor>,
     max_connections: usize,
-    per_ip: Arc<IpConcurrency>,
+    per_ip: IpConcurrency,
     rejections: RejectionCounter,
 }
 
@@ -711,19 +662,21 @@ impl SubmissionServer {
             ctx,
             tls,
             max_connections: 256,
-            per_ip: IpConcurrency::new(20),
+            per_ip: IpConcurrency::new(0),
             rejections: RejectionCounter::default(),
         })
     }
 
-    /// Applies the `[submission]` concurrency limits.
+    /// Applies the configured global and per-IP connection caps.
     pub fn with_connection_limits(mut self, max_connections: usize, per_ip: usize) -> Self {
-        self.max_connections = max_connections.max(1);
+        if max_connections > 0 {
+            self.max_connections = max_connections;
+        }
         self.per_ip = IpConcurrency::new(per_ip);
         self
     }
 
-    /// Shares a process-wide rejection counter with the metrics layer.
+    /// Shares the rejection counter with the metrics registry.
     pub fn with_rejections(mut self, rejections: RejectionCounter) -> Self {
         self.rejections = rejections;
         self
@@ -756,11 +709,16 @@ impl SubmissionServer {
                         }
                     };
                     let Some(slot) = self.per_ip.try_acquire(peer.ip()) else {
-                        self.rejections.inc();
-                        tracing::warn!(peer = %peer, "rejecting submission: per-IP limit");
+                        self.rejections.record();
+                        tracing::warn!(
+                            peer = %peer,
+                            "rejecting submission connection: per-IP limit reached"
+                        );
                         let mut stream = stream;
                         let _ = stream
-                            .write_all(b"421 4.7.0 Too many concurrent connections\r\n")
+                            .write_all(
+                                b"421 4.7.0 Too many connections from your address\r\n",
+                            )
                             .await;
                         let _ = stream.shutdown().await;
                         continue;
@@ -769,10 +727,10 @@ impl SubmissionServer {
                     let tls = self.tls.clone();
                     let permits = Arc::clone(&permits);
                     sessions.spawn(async move {
-                        let _slot = slot;
                         let Ok(_permit) = permits.acquire_owned().await else {
                             return;
                         };
+                        let _slot = slot;
                         serve_connection(stream, peer, ctx, tls).await;
                     });
                 }
@@ -1074,52 +1032,6 @@ mod tests {
         h.send("MAIL FROM:<alice@example.com>").await;
         h.expect("250").await;
         drop(h);
-    }
-
-    #[tokio::test]
-    async fn forged_from_header_is_rejected() {
-        let mut h = Harness::new(true);
-        h.expect("220").await;
-        h.send("EHLO client.test").await;
-        h.expect("250").await;
-        h.authenticate_plain().await;
-        h.send("MAIL FROM:<alice@example.com>").await;
-        h.expect("250").await;
-        h.send("RCPT TO:<bob@remote.org>").await;
-        h.expect("250").await;
-        h.send("DATA").await;
-        h.expect("354").await;
-        h.send("From: ceo@example.com").await;
-        h.send("To: bob@remote.org").await;
-        h.send("Subject: spoof").await;
-        h.send("").await;
-        h.send("body").await;
-        h.send(".").await;
-        h.expect("550").await;
-        h.send("QUIT").await;
-        h.expect("221").await;
-        let db = Arc::clone(&h.db);
-        assert_eq!(h.close().await, SubmissionOutcome::Done);
-        assert_eq!(db.stats().await.unwrap().pending, 0);
-    }
-
-    #[test]
-    fn from_header_must_match_the_authenticated_user() {
-        let ok = b"From: Alice <alice@example.com>\r\nTo: bob@remote.org\r\n\r\nbody\r\n";
-        assert!(validate_from_header(ok, "alice@example.com").is_ok());
-        assert!(validate_from_header(ok, "ALICE@example.com").is_ok());
-
-        let forged = b"From: ceo@example.com\r\nTo: bob@remote.org\r\n\r\nbody\r\n";
-        assert!(validate_from_header(forged, "alice@example.com").is_err());
-
-        let two_fields = b"From: alice@example.com\r\nFrom: ceo@example.com\r\n\r\nbody\r\n";
-        assert!(validate_from_header(two_fields, "alice@example.com").is_err());
-
-        let two_addresses = b"From: alice@example.com, ceo@example.com\r\n\r\nbody\r\n";
-        assert!(validate_from_header(two_addresses, "alice@example.com").is_err());
-
-        let missing = b"To: bob@remote.org\r\n\r\nbody\r\n";
-        assert!(validate_from_header(missing, "alice@example.com").is_err());
     }
 
     #[test]

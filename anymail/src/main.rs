@@ -6,6 +6,8 @@
 //! * `gen-dkim-key` — create a 2048-bit DKIM key and print the DNS record.
 //! * `send` — send one message through the compiled backend (M1 check).
 //! * `accounts` — manage local mailboxes.
+//! * `backup` — snapshot SQLite + Maildir into a directory.
+//! * `verify` — integrity-check the database and referenced files.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -69,6 +71,14 @@ enum Command {
         #[command(subcommand)]
         command: AccountsCommand,
     },
+    /// Snapshot the database and Maildir into a backup directory
+    Backup {
+        /// Destination directory (must not exist)
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Check database integrity and that every referenced file exists
+    Verify,
 }
 
 #[derive(Debug, Subcommand)]
@@ -106,7 +116,111 @@ async fn run(cli: Cli) -> Result<()> {
             html,
         } => send_test(&cli.config, from, to, subject, text, html).await,
         Command::Accounts { command } => accounts(&cli.config, command),
+        Command::Backup { out } => backup(&cli.config, &out),
+        Command::Verify => verify(&cli.config),
     }
+}
+
+/// Copies a directory tree, skipping symlinks. Used for Maildir and local
+/// attachments; OSS-backed attachments are not local and are skipped.
+fn copy_tree(src: &Path, dest: &Path) -> Result<()> {
+    if !src.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dest)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = dest.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_tree(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn backup(config_path: &Path, out: &Path) -> Result<()> {
+    let config = AnyMailConfig::load(config_path)
+        .with_context(|| format!("loading {}", config_path.display()))?;
+    if out.exists() {
+        bail!("backup destination already exists: {}", out.display());
+    }
+    std::fs::create_dir_all(out)?;
+
+    let db = Database::open(&config.store.db_path)
+        .with_context(|| format!("opening database {}", config.store.db_path.display()))?;
+    db.integrity_check()
+        .context("refusing to back up a corrupt database")?;
+    let messages = db.all_messages()?;
+    let schema_version = db.schema_version()?;
+    db.backup_to(out.join("anymail.db"))?;
+    copy_tree(&config.store.maildir, &out.join("maildir"))?;
+
+    let manifest = serde_json::json!({
+        "created_at": chrono::Utc::now().to_rfc3339(),
+        "schema_version": schema_version,
+        "messages": messages.len(),
+        "database": "anymail.db",
+        "maildir": "maildir",
+    });
+    std::fs::write(
+        out.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    println!(
+        "backup written to {} ({} messages, schema v{})",
+        out.display(),
+        messages.len(),
+        schema_version
+    );
+    Ok(())
+}
+
+fn verify(config_path: &Path) -> Result<()> {
+    let config = AnyMailConfig::load(config_path)
+        .with_context(|| format!("loading {}", config_path.display()))?;
+    let db = Database::open(&config.store.db_path)
+        .with_context(|| format!("opening database {}", config.store.db_path.display()))?;
+    db.integrity_check().context("database integrity")?;
+    let messages = db.all_messages()?;
+
+    let mut missing = Vec::new();
+    let mut local_attachments = 0usize;
+    for message in &messages {
+        if !Path::new(&message.maildir_path).is_file() {
+            missing.push(message.maildir_path.clone());
+        }
+        for attachment in &message.attachments {
+            // Remote object-storage URIs cannot be checked from here.
+            if attachment.uri.contains("://") {
+                continue;
+            }
+            local_attachments += 1;
+            if !Path::new(&attachment.uri).is_file() {
+                missing.push(attachment.uri.clone());
+            }
+        }
+    }
+    if !missing.is_empty() {
+        for path in missing.iter().take(20) {
+            eprintln!("missing: {path}");
+        }
+        bail!(
+            "verify failed: {} referenced file(s) missing ({} messages, {} local attachments)",
+            missing.len(),
+            messages.len(),
+            local_attachments
+        );
+    }
+    println!(
+        "verify ok: {} messages, {} local attachments, schema v{}",
+        messages.len(),
+        local_attachments,
+        db.schema_version()?
+    );
+    Ok(())
 }
 
 fn init_tracing() {

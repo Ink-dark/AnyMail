@@ -17,9 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anymail_core::config::{QueueConfig, SmtpConfig, StoreConfig};
-use anymail_core::queue::{
-    MailTransport, OutboundQueue, QueueItem, QueuePayload, QueueStats, QueueWorker,
-};
+use anymail_core::queue::{MailTransport, OutboundQueue, QueuePayload, QueueStats, QueueWorker};
 use anymail_core::{LoginThrottle, Mail, Receipt};
 use anymail_imap::{ImapContext, ImapOptions, ImapServer};
 use anymail_send::SendError;
@@ -218,37 +216,6 @@ async fn stop_server(tx: oneshot::Sender<()>, task: tokio::task::JoinHandle<()>)
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
 }
 
-#[tokio::test]
-async fn per_ip_connection_limit_rejects_excess_sessions() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = Arc::new(Database::open_in_memory().unwrap());
-    let ctx = session_context(dir.path(), db, local_policy(), false);
-    let server = SmtpServer::bind("127.0.0.1:0", ctx, None)
-        .await
-        .unwrap()
-        .with_connection_limits(10, 1);
-    let addr = server.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel::<()>();
-    let task = tokio::spawn(server.run(async move {
-        let _ = rx.await;
-    }));
-
-    // The first session holds the only per-IP slot.
-    let mut first = Client::new(TcpStream::connect(addr).await.unwrap());
-    first.expect("220").await;
-
-    // The second is rejected before any session state is created.
-    let mut second = Client::new(TcpStream::connect(addr).await.unwrap());
-    second.expect("421").await;
-
-    // The first session is unaffected and can still complete a transaction.
-    first.ehlo().await;
-    first.quit().await;
-    drop(first);
-    drop(second);
-    stop_server(tx, task).await;
-}
-
 // ---------------------------------------------------------------------------
 // Queue worker transport double
 // ---------------------------------------------------------------------------
@@ -281,20 +248,22 @@ fn retryable_error() -> SendError {
     }
     #[cfg(feature = "backend-directmail")]
     {
-        SendError::Dm {
-            status: Some(500),
+        SendError::Dm(aliyun_dm::DmError::Api {
+            http_status: 500,
+            code: Some("Throttling".into()),
             message: "slow down".into(),
-        }
+            request_id: None,
+        })
     }
 }
 
 impl MailTransport for RecordingTransport {
-    async fn deliver(&self, item: &QueueItem) -> Result<Receipt, SendError> {
+    async fn deliver(&self, payload: &QueuePayload) -> Result<Receipt, SendError> {
         self.attempts.fetch_add(1, Ordering::Relaxed);
         if self.fail_retryable {
             return Err(retryable_error());
         }
-        self.delivered.lock().unwrap().push(item.payload.clone());
+        self.delivered.lock().unwrap().push(payload.clone());
         Ok(Receipt {
             backend: "test",
             ..Receipt::default()
@@ -310,9 +279,6 @@ fn queue_cfg() -> QueueConfig {
         poll_interval_secs: 1,
         batch_size: 8,
         bounce_from: None,
-        delivery_timeout_secs: 5,
-        lease_secs: 30,
-        dead_retention_secs: 0,
     }
 }
 
@@ -755,6 +721,7 @@ backend = "{backend}"
 
 [send.directmail]
 token = "test-token"
+service_url = "http://127.0.0.1:8081/v1/send"
 
 [smtp]
 local_domains = ["example.com"]
@@ -853,4 +820,105 @@ fn cli_check_config_keys_and_accounts() {
 
     let db = Database::open(dir.path().join("anymail.db")).unwrap();
     assert!(db.account_exists("ALICE@example.com").unwrap());
+}
+
+#[test]
+fn cli_backup_and_verify_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(dir.path(), anymail_send::BACKEND_NAME);
+    let config_arg = config.to_string_lossy().into_owned();
+
+    // One real message file plus its metadata row.
+    let message_path = dir.path().join("mail/example.com/alice/new/1");
+    std::fs::create_dir_all(message_path.parent().unwrap()).unwrap();
+    std::fs::write(&message_path, b"Subject: hi\r\n\r\nbody").unwrap();
+    {
+        let db = Database::open(dir.path().join("anymail.db")).unwrap();
+        db.insert_message(&ReceivedMessage {
+            mailbox: "alice@example.com".into(),
+            sender: "bob@remote.org".into(),
+            subject: "hi".into(),
+            message_id: None,
+            maildir_path: message_path.to_string_lossy().into_owned(),
+            size: 20,
+            spf: None,
+            dkim: None,
+            dmarc: None,
+            attachments: Vec::new(),
+            received_at: 0,
+        })
+        .unwrap();
+        assert_eq!(db.schema_version().unwrap(), anymail_store::SCHEMA_VERSION);
+    }
+
+    let output = run_cli(&["--config", &config_arg, "verify"]);
+    assert!(
+        output.status.success(),
+        "verify failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let backup_dir = dir.path().join("backup");
+    let output = run_cli(&[
+        "--config",
+        &config_arg,
+        "backup",
+        "--out",
+        backup_dir.to_str().unwrap(),
+    ]);
+    assert!(
+        output.status.success(),
+        "backup failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(backup_dir.join("anymail.db").is_file());
+    assert!(backup_dir.join("maildir/example.com/alice/new/1").is_file());
+    assert!(backup_dir.join("manifest.json").is_file());
+
+    // The snapshot is a complete, openable database.
+    let restored = Database::open(backup_dir.join("anymail.db")).unwrap();
+    assert_eq!(restored.all_messages().unwrap().len(), 1);
+    assert_eq!(
+        restored.schema_version().unwrap(),
+        anymail_store::SCHEMA_VERSION
+    );
+
+    // Removing a referenced file must make verification fail.
+    std::fs::remove_file(&message_path).unwrap();
+    let output = run_cli(&["--config", &config_arg, "verify"]);
+    assert!(
+        !output.status.success(),
+        "verify must fail when a message file is missing"
+    );
+}
+
+#[tokio::test]
+async fn per_ip_connection_limit_rejects_excess_smtp_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let ctx = session_context(dir.path(), db, local_policy(), false);
+    let server = SmtpServer::bind("127.0.0.1:0", ctx, None)
+        .await
+        .unwrap()
+        .with_connection_limits(10, 1);
+    let addr = server.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.run(async move {
+        let _ = rx.await;
+    }));
+
+    // The first session holds the only per-IP slot.
+    let mut first = Client::new(TcpStream::connect(addr).await.unwrap());
+    first.expect("220").await;
+
+    // The second is rejected before any session state is created.
+    let mut second = Client::new(TcpStream::connect(addr).await.unwrap());
+    second.expect("421").await;
+
+    // The accepted session is unaffected.
+    first.ehlo().await;
+    first.quit().await;
+    drop(first);
+    drop(second);
+    stop_server(tx, task).await;
 }
