@@ -3,6 +3,7 @@
 一个自托管的邮件服务：收信（SMTP/STARTTLS/SPF/反开放中继）、认证提交（submission）与 IMAP 访问，配合发信（**编译期二选一**：直连 MX 或阿里云 DirectMail）共用一套存储与编排层。DirectMail 后端通过 `services/directmail` 里的特化 Python 服务调用官方 SDK，支持 Advanced 附件。
 
 - 需求文档：[docs/AnyMail_PRD.md](docs/AnyMail_PRD.md)
+- 生产就绪度与安全评估：[docs/production-readiness.md](docs/production-readiness.md)
 
 ## 架构
 
