@@ -22,13 +22,9 @@ opportunistic_tls = true
 connect_timeout_secs = 30
 
 [send.directmail]
-# 特化的 Python 发信服务（services/directmail），支持 Advanced 附件。
-# AccessKey 放在服务端环境变量，不写在这里。
-service_url = "http://127.0.0.1:8081/v1/send"
-# 必填，与服务端 RELAY_TOKEN 一致；服务端无 token 时拒绝启动发信请求。
-token = "change-me"
+region = "cn-hangzhou"
 from_alias = "noreply"
-timeout_secs = 30
+# AccessKey 走环境变量 ALIBABA_CLOUD_ACCESS_KEY_ID / _SECRET，不写在这里
 
 [smtp]
 # 只为这些域收信；其余域一律 550（反开放中继）
@@ -80,14 +76,14 @@ backoff_base_secs = 60
 backoff_max_secs = 43200
 poll_interval_secs = 10
 batch_size = 16
-# 单次投递尝试上限；超时按可重试失败处理，避免 worker 永久阻塞
-delivery_timeout_secs = 300
-# 队列行租约必须大于 delivery_timeout_secs，防止慢投递被第二个 worker 重复领取
-lease_secs = 600
-# dead 队列行保留期；0 表示永久保留（仍可手动 /_ops/queue/purge）
-dead_retention_secs = 604800
 # 退信（DSN）信封发件人；留空则使用 MAILER-DAEMON@<helo_domain>
 # bounce_from = "MAILER-DAEMON@yourdomain.com"
+# 单次投递硬超时（DNS+连接+TLS+DATA），超时按可重试处理
+delivery_timeout_secs = 120
+# 租约必须大于投递超时，避免慢投递被第二个 worker 重复领取
+lease_secs = 600
+# dead 队列行保留期（秒），之后自动清理
+dead_retention_secs = 604800
 
 [security]
 # 登录失败限流：窗口期内失败 max_login_attempts 次后锁定 lockout_secs 秒
@@ -95,19 +91,25 @@ max_login_attempts = 5
 login_window_secs = 300
 lockout_secs = 900
 
-[api]
-# 公网 HTTP 入口（反代到 :443）：/status/* 与未来的 /api/v1/*
-listen = "127.0.0.1:8080"
-# /_ops/* 管理令牌；不配置时仅允许回环地址访问
-# admin_token = "change-me"
-# 匿名 /status/summary 每 IP 每分钟请求上限
-status_rate_limit_per_min = 10
-# 业务 API 服务账号（Bearer）；scopes: mail:send | mail:read | stats:read | account:manage
-# [[api.service_tokens]]
-# token = "change-me-too"
-# account = "alice@yourdomain.com"
-# scopes = ["mail:read"]
-
 [metrics]
-# 仅挂 /_ops/*，保持在回环或内网，绝不能暴露公网
-listen = "127.0.0.1:9100"
+listen = "0.0.0.0:9100"
+
+[api]
+# 仅当至少配置一个 [[api.tokens]] 时才启动 HTTP API
+listen = "127.0.0.1:8080"
+max_body_bytes = 26214400
+# Idempotency-Key 响应缓存时长（秒）
+idempotency_ttl_secs = 86400
+max_event_connections = 128
+event_heartbeat_secs = 15
+session_ttl_secs = 3600
+# 浏览器会话可用的 scope；默认与 API_SCOPES 一致
+session_scopes = ["mail:send", "outbound:read", "events:read", "ops:read", "ops:write"]
+# 严格 CORS 白名单，禁止 "*"
+cors_origins = []
+secure_cookies = true
+
+# [[api.tokens]]
+# token = "replace-with-a-32-byte-random-secret"
+# scopes = ["mail:send", "outbound:read", "events:read"]
+# rate_limit_per_minute = 60

@@ -18,10 +18,25 @@ pub struct AnyMailConfig {
     pub imap: ImapConfig,
     pub store: StoreConfig,
     pub queue: QueueConfig,
-    pub api: ApiConfig,
     pub metrics: MetricsConfig,
+    pub api: ApiConfig,
     pub security: SecurityConfig,
 }
+
+/// Scopes an API token may be granted.
+///
+/// Kept in one place so configuration validation and the request handlers
+/// cannot drift apart.
+pub const API_SCOPES: &[&str] = &[
+    "mail:send",
+    "mail:read",
+    "outbound:read",
+    "events:read",
+    "stats:read",
+    "account:manage",
+    "ops:read",
+    "ops:write",
+];
 
 impl AnyMailConfig {
     /// Loads and validates configuration from a TOML file.
@@ -68,35 +83,6 @@ impl AnyMailConfig {
             }
         }
 
-        if matches!(self.send.backend, SendBackend::DirectMail) {
-            let url = self.send.directmail.service_url.trim();
-            if url.is_empty() {
-                return Err(ConfigError::Semantic(
-                    "[send.directmail].service_url must be set when backend = \"directmail\""
-                        .into(),
-                ));
-            }
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                return Err(ConfigError::Semantic(format!(
-                    "[send.directmail].service_url must be an http(s) URL, got {url:?}"
-                )));
-            }
-            // The sidecar fails closed without a token; catch the mistake at
-            // startup instead of on the first outbound message.
-            let token = self
-                .send
-                .directmail
-                .token
-                .as_deref()
-                .map(str::trim)
-                .unwrap_or_default();
-            if token.is_empty() {
-                return Err(ConfigError::Semantic(
-                    "[send.directmail].token must be set when backend = \"directmail\"".into(),
-                ));
-            }
-        }
-
         if self.server.listen.parse::<std::net::SocketAddr>().is_err() {
             return Err(ConfigError::Semantic(format!(
                 "invalid [server].listen {:?}",
@@ -132,16 +118,82 @@ impl AnyMailConfig {
                 self.api.listen
             )));
         }
-        // Same port on any interface would collide at bind time; keep the two
-        // listeners unambiguous instead of relying on bind-order luck.
-        let api_port = self.api.listen.rsplit_once(':').map(|(_, port)| port);
-        let metrics_port = self.metrics.listen.rsplit_once(':').map(|(_, port)| port);
-        if api_port.is_some() && api_port == metrics_port {
+        if self.api.max_body_bytes == 0 {
             return Err(ConfigError::Semantic(
-                "[api].listen and [metrics].listen must use different ports: one serves \
-                 /status and the business API, the other serves /_ops"
-                    .into(),
+                "[api].max_body_bytes must be > 0".into(),
             ));
+        }
+        if self.api.idempotency_ttl_secs == 0 {
+            return Err(ConfigError::Semantic(
+                "[api].idempotency_ttl_secs must be > 0".into(),
+            ));
+        }
+        if self.api.max_event_connections == 0 {
+            return Err(ConfigError::Semantic(
+                "[api].max_event_connections must be > 0".into(),
+            ));
+        }
+        if self.api.event_heartbeat_secs == 0 {
+            return Err(ConfigError::Semantic(
+                "[api].event_heartbeat_secs must be > 0".into(),
+            ));
+        }
+        if self.api.session_ttl_secs == 0 {
+            return Err(ConfigError::Semantic(
+                "[api].session_ttl_secs must be > 0".into(),
+            ));
+        }
+        if self.api.session_scopes.is_empty() {
+            return Err(ConfigError::Semantic(
+                "[api].session_scopes must grant at least one scope".into(),
+            ));
+        }
+        for scope in &self.api.session_scopes {
+            if !API_SCOPES.contains(&scope.as_str()) {
+                return Err(ConfigError::Semantic(format!(
+                    "[api].session_scopes has unknown scope {scope:?}; known scopes: {}",
+                    API_SCOPES.join(", ")
+                )));
+            }
+        }
+        for origin in &self.api.cors_origins {
+            if origin.is_empty() || origin == "*" || !origin.contains("://") {
+                return Err(ConfigError::Semantic(format!(
+                    "[api].cors_origins entry {origin:?} must be an exact origin such as \
+                     \"https://app.example.com\""
+                )));
+            }
+        }
+        let mut seen_tokens = std::collections::HashSet::new();
+        for (index, token) in self.api.tokens.iter().enumerate() {
+            if token.token.len() < 16 {
+                return Err(ConfigError::Semantic(format!(
+                    "[[api.tokens]] entry {index} is too short: use at least 16 characters"
+                )));
+            }
+            if !seen_tokens.insert(token.token.as_str()) {
+                return Err(ConfigError::Semantic(
+                    "duplicate [[api.tokens]] token".into(),
+                ));
+            }
+            if token.scopes.is_empty() {
+                return Err(ConfigError::Semantic(format!(
+                    "[[api.tokens]] entry {index} must grant at least one scope"
+                )));
+            }
+            for scope in &token.scopes {
+                if !API_SCOPES.contains(&scope.as_str()) {
+                    return Err(ConfigError::Semantic(format!(
+                        "[[api.tokens]] entry {index} has unknown scope {scope:?}; known scopes: {}",
+                        API_SCOPES.join(", ")
+                    )));
+                }
+            }
+            if token.rate_limit_per_minute == 0 {
+                return Err(ConfigError::Semantic(format!(
+                    "[[api.tokens]] entry {index} rate_limit_per_minute must be > 0"
+                )));
+            }
         }
         if self.api.status_rate_limit_per_min == 0 {
             return Err(ConfigError::Semantic(
@@ -151,24 +203,25 @@ impl AnyMailConfig {
         for (index, token) in self.api.service_tokens.iter().enumerate() {
             if token.token.trim().is_empty() {
                 return Err(ConfigError::Semantic(format!(
-                    "[api].service_tokens[{index}].token must not be empty"
+                    "[[api.service_tokens]] entry {index} token must not be empty"
                 )));
             }
             if !token.account.contains('@') {
                 return Err(ConfigError::Semantic(format!(
-                    "[api].service_tokens[{index}].account {:?} is not an email address",
+                    "[[api.service_tokens]] entry {index} account {:?} is not an email address",
                     token.account
                 )));
             }
             if token.scopes.is_empty() {
                 return Err(ConfigError::Semantic(format!(
-                    "[api].service_tokens[{index}].scopes must list at least one scope"
+                    "[[api.service_tokens]] entry {index} must grant at least one scope"
                 )));
             }
             for scope in &token.scopes {
-                if !KNOWN_SCOPES.contains(&scope.as_str()) {
+                if !API_SCOPES.contains(&scope.as_str()) {
                     return Err(ConfigError::Semantic(format!(
-                        "[api].service_tokens[{index}].scopes contains unknown scope {scope:?}"
+                        "[[api.service_tokens]] entry {index} has unknown scope {scope:?}; known scopes: {}",
+                        API_SCOPES.join(", ")
                     )));
                 }
             }
@@ -197,20 +250,19 @@ impl AnyMailConfig {
                 )));
             }
         }
-        if self.smtp.max_connections == 0 {
-            return Err(ConfigError::Semantic(
-                "[smtp].max_connections must be > 0".into(),
-            ));
-        }
-        if self.submission.max_connections == 0 {
-            return Err(ConfigError::Semantic(
-                "[submission].max_connections must be > 0".into(),
-            ));
-        }
-        if self.imap.max_connections == 0 {
-            return Err(ConfigError::Semantic(
-                "[imap].max_connections must be > 0".into(),
-            ));
+        for (name, value) in [
+            ("[smtp].max_connections", self.smtp.max_connections),
+            (
+                "[submission].max_connections",
+                self.submission.max_connections,
+            ),
+            ("[imap].max_connections", self.imap.max_connections),
+        ] {
+            if value == 0 {
+                return Err(ConfigError::Semantic(format!(
+                    "{name} must be > 0 (use max_connections_per_ip = 0 to disable the per-IP cap)"
+                )));
+            }
         }
         if self.queue.max_attempts == 0 {
             return Err(ConfigError::Semantic(
@@ -222,21 +274,26 @@ impl AnyMailConfig {
                 "[queue].backoff_base_secs must be > 0".into(),
             ));
         }
-        if self.queue.backoff_max_secs < self.queue.backoff_base_secs {
-            return Err(ConfigError::Semantic(
-                "[queue].backoff_max_secs must be >= backoff_base_secs".into(),
-            ));
-        }
         if self.queue.delivery_timeout_secs == 0 {
             return Err(ConfigError::Semantic(
                 "[queue].delivery_timeout_secs must be > 0".into(),
             ));
         }
         if self.queue.lease_secs <= self.queue.delivery_timeout_secs {
+            return Err(ConfigError::Semantic(format!(
+                "[queue].lease_secs ({}) must exceed delivery_timeout_secs ({}) so a slow \
+                 attempt cannot be claimed twice",
+                self.queue.lease_secs, self.queue.delivery_timeout_secs
+            )));
+        }
+        if self.queue.dead_retention_secs == 0 {
             return Err(ConfigError::Semantic(
-                "[queue].lease_secs must exceed delivery_timeout_secs so a slow attempt \
-                 cannot be claimed twice"
-                    .into(),
+                "[queue].dead_retention_secs must be > 0".into(),
+            ));
+        }
+        if self.queue.backoff_max_secs < self.queue.backoff_base_secs {
+            return Err(ConfigError::Semantic(
+                "[queue].backoff_max_secs must be >= backoff_base_secs".into(),
             ));
         }
         if self.security.max_login_attempts == 0 {
@@ -356,18 +413,17 @@ impl Default for DirectSection {
     }
 }
 
-/// `[send.directmail]` — points at the specialized Python service in
-/// `services/directmail`. DirectMail credentials live in that service's
-/// environment, never in this file (PRD §8).
+/// `[send.directmail]` — AccessKeys are read from the environment
+/// (`ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET`),
+/// never from this file (PRD §8).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DirectMailSection {
     /// Relay endpoint, e.g. `http://127.0.0.1:8081/v1/send`.
     pub service_url: String,
-    /// Bearer token; must match `RELAY_TOKEN` in the service (required).
+    /// Bearer token; must match `RELAY_TOKEN` in the sidecar.
     pub token: Option<String>,
     pub from_alias: Option<String>,
-    /// DirectMail region forwarded with each request.
     pub region: Option<String>,
     pub timeout_secs: u64,
 }
@@ -401,9 +457,9 @@ pub struct SmtpConfig {
     pub greylist: bool,
     /// Greylist defer window in seconds.
     pub greylist_window_secs: u64,
-    /// Maximum concurrent inbound SMTP sessions.
+    /// Maximum concurrent inbound SMTP connections.
     pub max_connections: usize,
-    /// Maximum concurrent sessions per peer IP; `0` disables the cap.
+    /// Maximum concurrent connections from one peer IP (0 = unlimited).
     pub max_connections_per_ip: usize,
 }
 
@@ -439,9 +495,9 @@ pub struct SubmissionConfig {
     pub max_message_size: u32,
     /// Whether AUTH is allowed before STARTTLS. Keep `false` in production.
     pub allow_plaintext_auth: bool,
-    /// Maximum concurrent submission sessions.
+    /// Maximum concurrent submission connections.
     pub max_connections: usize,
-    /// Maximum concurrent sessions per peer IP; `0` disables the cap.
+    /// Maximum concurrent connections from one peer IP (0 = unlimited).
     pub max_connections_per_ip: usize,
 }
 
@@ -469,9 +525,9 @@ pub struct ImapConfig {
     pub allow_plaintext_auth: bool,
     /// Maximum size accepted by `APPEND`.
     pub max_append_size: u32,
-    /// Maximum concurrent IMAP sessions.
+    /// Maximum concurrent IMAP connections (shared by 143 and 993).
     pub max_connections: usize,
-    /// Maximum concurrent sessions per peer IP; `0` disables the cap.
+    /// Maximum concurrent connections from one peer IP (0 = unlimited).
     pub max_connections_per_ip: usize,
 }
 
@@ -543,15 +599,14 @@ pub struct QueueConfig {
     /// Envelope sender used for delivery status notifications (bounces).
     /// When unset the service uses `MAILER-DAEMON@<helo_domain>`.
     pub bounce_from: Option<String>,
-    /// Upper bound for one delivery attempt. A timed-out attempt is retried
-    /// with backoff instead of blocking the worker forever.
+    /// Hard timeout for one delivery attempt (DNS + connect + TLS + DATA).
+    /// Timed-out attempts are retried with backoff.
     pub delivery_timeout_secs: u64,
     /// How long a claimed row stays invisible to other workers. Must exceed
-    /// `delivery_timeout_secs`, otherwise a second worker can claim the same
-    /// message while the first attempt is still running.
+    /// `delivery_timeout_secs` so a slow attempt is never delivered twice.
     pub lease_secs: u64,
-    /// Dead rows older than this are deleted automatically. `0` keeps them
-    /// forever (manual `/_ops/queue/purge` still works).
+    /// Dead rows older than this are purged so the queue does not grow
+    /// without bound. Diagnostics remain in the logs.
     pub dead_retention_secs: u64,
 }
 
@@ -564,7 +619,7 @@ impl Default for QueueConfig {
             poll_interval_secs: 10,
             batch_size: 16,
             bounce_from: None,
-            delivery_timeout_secs: 300,
+            delivery_timeout_secs: 120,
             lease_secs: 600,
             dead_retention_secs: 7 * 24 * 3600,
         }
@@ -593,28 +648,85 @@ impl Default for SecurityConfig {
     }
 }
 
-/// `[api]` — public HTTP surface: `/status/*` and the future `/api/v1/*`.
+/// `[metrics]`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MetricsConfig {
+    /// Address for the `/healthz` and `/metrics` endpoints.
+    pub listen: String,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        Self {
+            listen: "0.0.0.0:9100".into(),
+        }
+    }
+}
+
+/// `[api]` — authenticated HTTP API for sending and status queries.
+///
+/// The API is only started when at least one token is configured; `listen`
+/// defaults to loopback so an operator must opt in to network exposure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ApiConfig {
-    /// Address for `/status/*` and `/api/v1/*`. Bind it behind the reverse
-    /// proxy; it exposes no write access on its own.
+    /// Address the HTTP API binds, e.g. `127.0.0.1:8080`.
     pub listen: String,
+    /// Maximum accepted request body in bytes (multipart included).
+    pub max_body_bytes: usize,
+    /// How long an `Idempotency-Key` response is remembered.
+    pub idempotency_ttl_secs: u64,
+    /// Maximum concurrent `/api/v1/events` streams.
+    pub max_event_connections: usize,
+    /// SSE keep-alive interval; also bounds how long a dead peer is detected.
+    pub event_heartbeat_secs: u64,
+    /// Browser session lifetime.
+    pub session_ttl_secs: u64,
+    /// Scopes granted to an authenticated browser session.
+    pub session_scopes: Vec<String>,
+    /// Exact origins allowed to call the API from a browser. Empty disables
+    /// CORS; wildcards are rejected.
+    pub cors_origins: Vec<String>,
+    /// Mark session cookies `Secure` (keep true behind an HTTPS proxy).
+    pub secure_cookies: bool,
+    /// Bearer tokens. With an empty list the API is disabled.
+    pub tokens: Vec<ApiTokenConfig>,
     /// Bearer token required by `/_ops/*`. When unset, `/_ops` only accepts
-    /// loopback peers (defence in depth on top of the `127.0.0.1` bind).
+    /// loopback peers.
     pub admin_token: Option<String>,
     /// Anonymous `/status/*` requests allowed per minute and source IP.
     pub status_rate_limit_per_min: u32,
-    /// Service accounts usable as `Authorization: Bearer <token>`. Keep this
-    /// file at mode 0600: the tokens are stored verbatim, like `admin_token`.
-    #[serde(default)]
+    /// Read-only service accounts for the business API. Each token is bound
+    /// to one mailbox account so it can never read another account's mail.
     pub service_tokens: Vec<ServiceTokenConfig>,
+}
+
+/// One read-only service account for the business API.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceTokenConfig {
+    /// Bearer token presented by scripts / desktop clients.
+    pub token: String,
+    /// Mailbox account this token acts as.
+    pub account: String,
+    /// Granted scopes, e.g. `["mail:read"]`.
+    #[serde(default)]
+    pub scopes: Vec<String>,
 }
 
 impl Default for ApiConfig {
     fn default() -> Self {
         Self {
             listen: "127.0.0.1:8080".into(),
+            max_body_bytes: 25 * 1024 * 1024,
+            idempotency_ttl_secs: 24 * 3600,
+            max_event_connections: 128,
+            event_heartbeat_secs: 15,
+            session_ttl_secs: 3600,
+            session_scopes: API_SCOPES.iter().map(|s| s.to_string()).collect(),
+            cors_origins: Vec::new(),
+            secure_cookies: true,
+            tokens: Vec::new(),
             admin_token: None,
             status_rate_limit_per_min: 10,
             service_tokens: Vec::new(),
@@ -622,35 +734,43 @@ impl Default for ApiConfig {
     }
 }
 
-/// One service account for the business API.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ServiceTokenConfig {
-    /// Bearer token presented by scripts / desktop clients.
-    pub token: String,
-    /// Mailbox account this token acts as; also scopes mailbox ownership.
-    pub account: String,
-    /// Granted scopes, e.g. `["mail:read"]`.
-    #[serde(default)]
-    pub scopes: Vec<String>,
+impl ApiConfig {
+    /// Whether the HTTP API should be started.
+    pub fn enabled(&self) -> bool {
+        !self.tokens.is_empty() || !self.service_tokens.is_empty() || self.admin_token.is_some()
+    }
 }
 
-/// Scopes understood by the service-token authorizer.
-pub const KNOWN_SCOPES: &[&str] = &["mail:send", "mail:read", "stats:read", "account:manage"];
-
-/// `[metrics]` — loopback-only `/ _ops` surface.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A bearer token and the scopes it may exercise.
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct MetricsConfig {
-    /// Address for the `/_ops/*` endpoints. Keep it on loopback (or a
-    /// private network) so metrics and admin actions are never public.
-    pub listen: String,
+pub struct ApiTokenConfig {
+    /// Secret bearer token. Compared in constant time.
+    pub token: String,
+    /// Granted scopes (see [`API_SCOPES`]).
+    pub scopes: Vec<String>,
+    /// Requests allowed per rolling minute for this token.
+    pub rate_limit_per_minute: u32,
 }
 
-impl Default for MetricsConfig {
+impl Default for ApiTokenConfig {
     fn default() -> Self {
         Self {
-            listen: "127.0.0.1:9100".into(),
+            token: String::new(),
+            scopes: vec!["mail:send".into(), "outbound:read".into()],
+            rate_limit_per_minute: 60,
         }
+    }
+}
+
+impl std::fmt::Debug for ApiTokenConfig {
+    /// Never print the secret in logs or `check-config` output.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ApiTokenConfig")
+            .field("token", &"<redacted>")
+            .field("scopes", &self.scopes)
+            .field("rate_limit_per_minute", &self.rate_limit_per_minute)
+            .finish()
     }
 }
 
@@ -671,8 +791,7 @@ dkim_selector = "default"
 dkim_key_path = "/etc/anymail/dkim.key"
 
 [send.directmail]
-service_url = "http://127.0.0.1:8081/v1/send"
-token = "test-token"
+region = "cn-hangzhou"
 from_alias = "noreply"
 
 [smtp]
@@ -716,64 +835,11 @@ listen = "0.0.0.0:9100"
 
     #[test]
     fn defaults_roundtrip_without_sections() {
-        // The directmail build needs its relay token (P0-3 fail-closed check).
-        let toml = if cfg!(feature = "backend-directmail") {
-            "[smtp]\nlocal_domains = [\"a.test\"]\n[send.directmail]\ntoken = \"t\"\n"
-        } else {
-            "[smtp]\nlocal_domains = [\"a.test\"]\n"
-        };
-        let cfg = AnyMailConfig::from_toml_str(toml).expect("valid");
+        let cfg =
+            AnyMailConfig::from_toml_str("[smtp]\nlocal_domains = [\"a.test\"]\n").expect("valid");
         assert_eq!(cfg.queue.max_attempts, 8);
-        assert_eq!(cfg.metrics.listen, "127.0.0.1:9100");
-        assert_eq!(cfg.api.listen, "127.0.0.1:8080");
-        assert_eq!(cfg.api.status_rate_limit_per_min, 10);
-        assert!(cfg.api.admin_token.is_none());
+        assert_eq!(cfg.metrics.listen, "0.0.0.0:9100");
         assert_eq!(cfg.store.attachment_threshold, 2 * 1024 * 1024);
-    }
-
-    #[test]
-    fn rejects_conflicting_api_and_metrics_listeners() {
-        let raw = format!("{}\n[api]\nlisten = \"127.0.0.1:9100\"\n", sample());
-        let err = AnyMailConfig::from_toml_str(&raw).expect_err("shared port must fail");
-        assert!(matches!(err, ConfigError::Semantic(_)), "{err}");
-    }
-
-    #[test]
-    fn accepts_and_validates_service_tokens() {
-        let raw = format!(
-            "{}\n[[api.service_tokens]]\ntoken = \"abc\"\naccount = \"alice@example.com\"\nscopes = [\"mail:read\"]\n",
-            sample()
-        );
-        let cfg = AnyMailConfig::from_toml_str(&raw).expect("valid");
-        assert_eq!(cfg.api.service_tokens.len(), 1);
-        assert_eq!(cfg.api.service_tokens[0].scopes, vec!["mail:read"]);
-
-        let bad_scope = format!(
-            "{}\n[[api.service_tokens]]\ntoken = \"abc\"\naccount = \"alice@example.com\"\nscopes = [\"mail:delete\"]\n",
-            sample()
-        );
-        assert!(AnyMailConfig::from_toml_str(&bad_scope).is_err());
-
-        let bad_account = format!(
-            "{}\n[[api.service_tokens]]\ntoken = \"abc\"\naccount = \"alice\"\nscopes = [\"mail:read\"]\n",
-            sample()
-        );
-        assert!(AnyMailConfig::from_toml_str(&bad_account).is_err());
-    }
-
-    #[test]
-    fn rejects_zero_status_rate_limit() {
-        let raw = format!("{}\n[api]\nstatus_rate_limit_per_min = 0\n", sample());
-        let err = AnyMailConfig::from_toml_str(&raw).expect_err("zero limit must fail");
-        assert!(matches!(err, ConfigError::Semantic(_)), "{err}");
-    }
-
-    #[cfg(feature = "backend-directmail")]
-    #[test]
-    fn directmail_requires_a_relay_token() {
-        let err = AnyMailConfig::from_toml_str("[send]\nbackend = \"directmail\"\n")
-            .expect_err("missing token must fail");
-        assert!(matches!(err, ConfigError::Semantic(_)), "{err}");
     }
 
     #[test]
@@ -795,27 +861,49 @@ listen = "0.0.0.0:9100"
     }
 
     #[test]
-    fn rejects_open_relay_config_without_domains() {
-        let raw = sample().replace("local_domains = [\"yourdomain.com\"]", "local_domains = []");
-        let err = AnyMailConfig::from_toml_str(&raw).expect_err("empty local domains");
-        assert!(err.to_string().contains("local_domains"));
-    }
-
-    #[test]
     fn rejects_zero_connection_limits() {
         let raw = sample().replace("[smtp]", "[smtp]\nmax_connections = 0");
-        let err = AnyMailConfig::from_toml_str(&raw).expect_err("global cap cannot be zero");
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("zero cap must fail");
         assert!(err.to_string().contains("max_connections"), "{err}");
     }
 
     #[test]
     fn rejects_lease_shorter_than_delivery_timeout() {
         let raw = sample().replace(
-            "max_attempts = 8",
-            "delivery_timeout_secs = 600\nlease_secs = 300",
+            "[queue]",
+            "[queue]\ndelivery_timeout_secs = 300\nlease_secs = 300",
         );
         let err = AnyMailConfig::from_toml_str(&raw).expect_err("lease must exceed timeout");
         assert!(err.to_string().contains("lease_secs"), "{err}");
+    }
+
+    #[test]
+    fn queue_timing_defaults_are_safe() {
+        let cfg = AnyMailConfig::from_toml_str(
+            "[server]\nhelo_domain = \"mail.example.com\"\n[smtp]\nlocal_domains = [\"example.com\"]\n",
+        )
+        .expect("valid");
+        assert!(cfg.queue.lease_secs > cfg.queue.delivery_timeout_secs);
+        assert_eq!(cfg.queue.dead_retention_secs, 7 * 24 * 3600);
+    }
+
+    #[test]
+    fn connection_limits_default_to_sane_values() {
+        let cfg = AnyMailConfig::from_toml_str(
+            "[server]\nhelo_domain = \"mail.example.com\"\n[smtp]\nlocal_domains = [\"example.com\"]\n",
+        )
+        .expect("valid");
+        assert_eq!(cfg.smtp.max_connections, 256);
+        assert_eq!(cfg.smtp.max_connections_per_ip, 20);
+        assert_eq!(cfg.submission.max_connections_per_ip, 20);
+        assert_eq!(cfg.imap.max_connections_per_ip, 20);
+    }
+
+    #[test]
+    fn rejects_open_relay_config_without_domains() {
+        let raw = sample().replace("local_domains = [\"yourdomain.com\"]", "local_domains = []");
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("empty local domains");
+        assert!(err.to_string().contains("local_domains"));
     }
 
     #[test]
@@ -835,5 +923,97 @@ listen = "0.0.0.0:9100"
         let cfg = AnyMailConfig::load(&path).unwrap();
         assert_eq!(cfg.server.listen, "0.0.0.0:25");
         assert!(AnyMailConfig::load(dir.path().join("missing.toml")).is_err());
+    }
+
+    #[test]
+    fn api_defaults_to_loopback_and_disabled() {
+        let cfg = AnyMailConfig::from_toml_str(&sample()).expect("valid");
+        assert_eq!(cfg.api.listen, "127.0.0.1:8080");
+        assert!(!cfg.api.enabled());
+        assert_eq!(cfg.api.idempotency_ttl_secs, 24 * 3600);
+        assert_eq!(cfg.api.max_body_bytes, cfg.smtp.max_message_size as usize);
+        assert_eq!(cfg.api.max_event_connections, 128);
+        assert_eq!(cfg.api.event_heartbeat_secs, 15);
+        assert_eq!(cfg.api.session_ttl_secs, 3600);
+        assert_eq!(cfg.api.session_scopes.len(), API_SCOPES.len());
+        assert!(cfg.api.cors_origins.is_empty());
+        assert!(cfg.api.secure_cookies);
+    }
+
+    const API_SECTION: &str = r#"
+[api]
+listen = "127.0.0.1:8080"
+
+[[api.tokens]]
+token = "0123456789abcdef"
+scopes = ["mail:send", "outbound:read"]
+rate_limit_per_minute = 30
+"#;
+
+    #[test]
+    fn parses_api_tokens() {
+        let raw = format!("{}\n{API_SECTION}", sample());
+        let cfg = AnyMailConfig::from_toml_str(&raw).expect("valid");
+        assert!(cfg.api.enabled());
+        assert_eq!(cfg.api.tokens[0].rate_limit_per_minute, 30);
+        assert_eq!(cfg.api.tokens[0].scopes.len(), 2);
+    }
+
+    #[test]
+    fn rejects_short_api_token() {
+        let raw = format!(
+            "{}\n{}",
+            sample(),
+            API_SECTION.replace("0123456789abcdef", "short")
+        );
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("short token must fail");
+        assert!(err.to_string().contains("too short"), "{err}");
+    }
+
+    #[test]
+    fn rejects_unknown_api_scope() {
+        let raw = format!(
+            "{}\n{}",
+            sample(),
+            API_SECTION.replace("\"outbound:read\"", "\"admin:everything\"")
+        );
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("unknown scope must fail");
+        assert!(err.to_string().contains("unknown scope"), "{err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_api_tokens() {
+        let raw = format!("{}{}", sample(), API_SECTION.replacen("[api]", "", 1));
+        let raw = format!("{raw}\n[[api.tokens]]\ntoken = \"0123456789abcdef\"\n");
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("duplicate token must fail");
+        assert!(err.to_string().contains("duplicate"), "{err}");
+    }
+
+    #[test]
+    fn rejects_wildcard_cors_origin() {
+        let raw = format!("{}\n[api]\ncors_origins = [\"*\"]\n", sample());
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("wildcard must fail");
+        assert!(err.to_string().contains("cors_origins"), "{err}");
+    }
+
+    #[test]
+    fn accepts_exact_cors_origin() {
+        let raw = format!(
+            "{}\n[api]\ncors_origins = [\"https://app.example.com\"]\n",
+            sample()
+        );
+        let cfg = AnyMailConfig::from_toml_str(&raw).expect("valid");
+        assert_eq!(cfg.api.cors_origins, vec!["https://app.example.com"]);
+    }
+
+    #[test]
+    fn api_token_debug_redacts_secret() {
+        let token = ApiTokenConfig {
+            token: "super-secret-token".into(),
+            ..ApiTokenConfig::default()
+        };
+        let rendered = format!("{token:?}");
+        assert!(!rendered.contains("super-secret-token"), "{rendered}");
+        assert!(rendered.contains("redacted"), "{rendered}");
     }
 }

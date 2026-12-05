@@ -67,7 +67,7 @@ pub struct ImapServer {
     tls: Option<TlsAcceptor>,
     implicit_tls: bool,
     max_connections: usize,
-    per_ip: Arc<IpConcurrency>,
+    per_ip: IpConcurrency,
     rejections: RejectionCounter,
 }
 
@@ -85,22 +85,9 @@ impl ImapServer {
             tls,
             implicit_tls: false,
             max_connections: 256,
-            per_ip: IpConcurrency::new(20),
+            per_ip: IpConcurrency::new(0),
             rejections: RejectionCounter::default(),
         })
-    }
-
-    /// Applies the `[imap]` concurrency limits.
-    pub fn with_connection_limits(mut self, max_connections: usize, per_ip: usize) -> Self {
-        self.max_connections = max_connections.max(1);
-        self.per_ip = IpConcurrency::new(per_ip);
-        self
-    }
-
-    /// Shares a process-wide rejection counter with the metrics layer.
-    pub fn with_rejections(mut self, rejections: RejectionCounter) -> Self {
-        self.rejections = rejections;
-        self
     }
 
     /// Binds an implicit-TLS listener (port 993).
@@ -116,9 +103,24 @@ impl ImapServer {
             tls: Some(tls),
             implicit_tls: true,
             max_connections: 256,
-            per_ip: IpConcurrency::new(20),
+            per_ip: IpConcurrency::new(0),
             rejections: RejectionCounter::default(),
         })
+    }
+
+    /// Applies the configured global and per-IP connection caps.
+    pub fn with_connection_limits(mut self, max_connections: usize, per_ip: usize) -> Self {
+        if max_connections > 0 {
+            self.max_connections = max_connections;
+        }
+        self.per_ip = IpConcurrency::new(per_ip);
+        self
+    }
+
+    /// Shares the rejection counter with the metrics registry.
+    pub fn with_rejections(mut self, rejections: RejectionCounter) -> Self {
+        self.rejections = rejections;
+        self
     }
 
     /// Local address actually bound.
@@ -148,15 +150,23 @@ impl ImapServer {
                         }
                     };
                     let Some(slot) = self.per_ip.try_acquire(peer.ip()) else {
-                        self.rejections.inc();
-                        tracing::warn!(peer = %peer, "rejecting IMAP connection: per-IP limit");
-                        let mut stream = stream;
-                        if !self.implicit_tls {
+                        self.rejections.record();
+                        tracing::warn!(
+                            peer = %peer,
+                            "rejecting IMAP connection: per-IP limit reached"
+                        );
+                        if self.implicit_tls {
+                            // No plaintext greeting is allowed before TLS.
+                            drop(stream);
+                        } else {
+                            let mut stream = stream;
                             let _ = stream
-                                .write_all(b"* BYE Too many concurrent connections\r\n")
+                                .write_all(
+                                    b"* BYE Too many connections from your address\r\n",
+                                )
                                 .await;
+                            let _ = stream.shutdown().await;
                         }
-                        let _ = stream.shutdown().await;
                         continue;
                     };
                     let ctx = Arc::clone(&self.ctx);
@@ -164,10 +174,10 @@ impl ImapServer {
                     let implicit = self.implicit_tls;
                     let permits = Arc::clone(&permits);
                     sessions.spawn(async move {
-                        let _slot = slot;
                         let Ok(_permit) = permits.acquire_owned().await else {
                             return;
                         };
+                        let _slot = slot;
                         serve_connection(stream, peer, ctx, tls, implicit).await;
                     });
                 }

@@ -35,6 +35,22 @@ use anymail_core::config::SmtpConfig;
 use anymail_store::{
     offload_attachments, AttachmentStore, Database, MaildirWriter, ReceivedMessage,
 };
+use tokio::sync::broadcast;
+
+/// Notification published after a message has been committed to storage.
+///
+/// Deliberately metadata-only: subscribers learn that a mailbox changed and
+/// can fetch the message through IMAP or the future read API. Message bodies
+/// never travel through the broadcast channel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboundEvent {
+    pub message_id: i64,
+    pub mailbox: String,
+    pub sender: String,
+    pub subject: String,
+    pub size: u64,
+    pub received_at: i64,
+}
 
 /// A message accepted at the end of DATA.
 #[derive(Debug, Clone)]
@@ -79,6 +95,7 @@ pub struct MailHandler {
     attachments: Arc<dyn AttachmentStore>,
     attachment_threshold: u64,
     mailbox_quota_bytes: u64,
+    events: Option<broadcast::Sender<InboundEvent>>,
 }
 
 /// Destination mailbox for a recipient. DMARC-quarantined mail is delivered
@@ -108,7 +125,16 @@ impl MailHandler {
             attachments,
             attachment_threshold,
             mailbox_quota_bytes,
+            events: None,
         }
+    }
+
+    /// Publishes an [`InboundEvent`] for every stored recipient. Optional:
+    /// when no API listener is configured the channel is absent and delivery
+    /// behaves exactly as before.
+    pub fn with_events(mut self, events: broadcast::Sender<InboundEvent>) -> Self {
+        self.events = Some(events);
+        self
     }
 
     /// Persists one message for every recipient, returning the metadata ids.
@@ -157,7 +183,7 @@ impl MailHandler {
             let id = self
                 .db
                 .insert_message(&ReceivedMessage {
-                    mailbox,
+                    mailbox: mailbox.clone(),
                     sender: msg.sender.clone(),
                     subject: subject.clone(),
                     message_id: mail_parser::MessageParser::default()
@@ -172,6 +198,18 @@ impl MailHandler {
                     received_at: msg.received_at,
                 })
                 .map_err(|e| HandlerError::Storage(e.to_string()))?;
+            if let Some(events) = &self.events {
+                // Lagged receivers are expected (slow SSE clients); the
+                // broadcast channel already drops the oldest entries.
+                let _ = events.send(InboundEvent {
+                    message_id: id,
+                    mailbox: mailbox.clone(),
+                    sender: msg.sender.clone(),
+                    subject: subject.clone(),
+                    size: raw.len() as u64,
+                    received_at: msg.received_at,
+                });
+            }
             ids.push(id);
         }
 
@@ -215,5 +253,55 @@ impl ReceivePolicy {
             .local_domains
             .iter()
             .any(|d| d.to_ascii_lowercase() == domain)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anymail_store::LocalAttachmentStore;
+
+    #[tokio::test]
+    async fn accepted_messages_publish_inbound_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let attachments: Arc<dyn AttachmentStore> =
+            Arc::new(LocalAttachmentStore::new(dir.path().join("attachments")));
+        let (tx, mut rx) = broadcast::channel(8);
+        let handler = MailHandler::new(
+            db,
+            MaildirWriter::new(dir.path().join("maildir")),
+            attachments,
+            1024,
+            0,
+        )
+        .with_events(tx);
+
+        let raw = b"From: sender@remote.org\r\nTo: alice@example.com\r\n\
+                    Subject: event test\r\n\r\nhello\r\n"
+            .to_vec();
+        let ids = handler
+            .deliver(IncomingMessage {
+                sender: "sender@remote.org".into(),
+                recipients: vec!["alice@example.com".into()],
+                data: raw.clone(),
+                peer_ip: "192.0.2.1".into(),
+                helo: "remote.org".into(),
+                spf: "pass".into(),
+                dkim: "none".into(),
+                dmarc: "none".into(),
+                quarantine: false,
+                received_at: 1_700_000_000,
+            })
+            .await
+            .expect("delivery");
+        assert_eq!(ids.len(), 1);
+
+        let event = rx.recv().await.expect("event");
+        assert_eq!(event.message_id, ids[0]);
+        assert_eq!(event.mailbox, "alice@example.com");
+        assert_eq!(event.sender, "sender@remote.org");
+        assert_eq!(event.subject, "event test");
+        assert_eq!(event.size, raw.len() as u64);
     }
 }

@@ -5,6 +5,7 @@
 //! codes and JSON bodies are exercised end to end without opening a socket.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use anymail::http::{ops_router, status_router, HttpState, SendProbe, WorkerObservation};
 use anymail::metrics::Metrics;
@@ -271,7 +272,7 @@ async fn ops_can_retry_and_purge_dead_queue_rows() {
     };
     for _ in 0..2 {
         let id = h.db.enqueue(mail.clone()).await.unwrap();
-        h.db.claim_due(10).await.unwrap();
+        h.db.claim_due(10, Duration::from_secs(60)).await.unwrap();
         h.db.mark_dead(id, "permanent").await.unwrap();
     }
     assert_eq!(h.db.stats().await.unwrap().dead, 2);

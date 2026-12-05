@@ -12,9 +12,9 @@ pub mod sender;
 pub mod throttle;
 
 pub use config::{
-    AnyMailConfig, ApiConfig, ConfigError, DirectMailSection, DirectSection, ImapConfig,
-    MetricsConfig, QueueConfig, SecurityConfig, SendBackend, SendConfig, ServerConfig,
-    ServiceTokenConfig, SmtpConfig, StoreConfig, SubmissionConfig, KNOWN_SCOPES,
+    AnyMailConfig, ApiConfig, ApiTokenConfig, ConfigError, DirectMailSection, DirectSection,
+    ImapConfig, MetricsConfig, QueueConfig, SecurityConfig, SendBackend, SendConfig, ServerConfig,
+    ServiceTokenConfig, SmtpConfig, StoreConfig, SubmissionConfig, API_SCOPES,
 };
 pub use netlimit::{IpConcurrency, IpSlot, RejectionCounter};
 pub use queue::{

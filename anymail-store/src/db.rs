@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anymail_core::queue::{
-    build_dsn, decode_payload, encode_payload, DeadBatch, OutboundQueue, QueueError, QueueItem,
-    QueuePayload, QueueStats, QueueStatus,
+    decode_payload, encode_payload, DeadBatch, OutboundQueue, QueueError, QueueItem, QueuePayload,
+    QueueStats, QueueStatus,
 };
 use anymail_core::{Mail, Receipt};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -22,57 +22,9 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Batch ids must be unique across processes and restarts: they are part of
-/// the sidecar idempotency key and of the per-batch DSN aggregation.
-fn new_batch_id(ts: i64) -> String {
-    format!("b{ts}-{}", uuid::Uuid::new_v4().simple())
-}
-
-/// Inserts the aggregated DSN rows for `dead` inside the caller's
-/// transaction, so a crash can never separate the terminal status update from
-/// the bounce that notifies the sender.
-fn enqueue_bounce_tx(
-    tx: &rusqlite::Transaction<'_>,
-    dead: &DeadBatch,
-    bounce_from: Option<&str>,
-    ts: i64,
-) -> StoreResult<Option<String>> {
-    let Some(bounce) = build_dsn(&dead.from, &dead.recipients, &dead.diagnostic, bounce_from)
-    else {
-        return Ok(None);
-    };
-    let batch_id = new_batch_id(ts);
-    let blob_id = {
-        tx.execute(
-            "INSERT INTO queue_blobs (data, created_at) VALUES (?1, ?2)",
-            params![bounce.data, ts],
-        )?;
-        tx.last_insert_rowid()
-    };
-    for recipient in &bounce.to {
-        let payload = QueuePayload::Raw {
-            from: bounce.from.clone(),
-            to: vec![recipient.clone()],
-            data: Vec::new(),
-        };
-        let envelope = serde_json::to_string(&encode_payload(&payload))?;
-        tx.execute(
-            "INSERT INTO outbound_queue
-                 (envelope, status, attempts, next_attempt_at, created_at, updated_at,
-                  batch_id, blob_id, envelope_from, recipient)
-             VALUES (?1, 'pending', 0, ?2, ?2, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                envelope,
-                ts,
-                batch_id,
-                blob_id,
-                bounce.from.as_str(),
-                recipient.as_str()
-            ],
-        )?;
-    }
-    Ok(Some(batch_id))
-}
+/// Schema version stored in `PRAGMA user_version`. Bump whenever a step is
+/// appended to [`Database::migrate`]; downgrades are refused at startup.
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// Case-insensitive membership test for a space-separated IMAP flag list.
 fn has_flag(flags: &str, wanted: &str) -> bool {
@@ -131,6 +83,46 @@ pub struct MailboxStatus {
     pub uidvalidity: i64,
 }
 
+/// Storage totals used by `/status/summary` and operational dashboards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreSummary {
+    pub messages: u64,
+    pub accounts: u64,
+    pub message_bytes: u64,
+}
+
+/// Per-recipient state of an outbound submission batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundRecipientStatus {
+    pub recipient: String,
+    /// `pending`, `sent` or `dead`.
+    pub status: String,
+    pub attempts: u32,
+    pub last_error: Option<String>,
+    pub receipt: Option<String>,
+}
+
+/// Aggregated state of every queue row created by one API submission.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundBatchStatus {
+    pub batch_id: String,
+    pub total: u64,
+    pub pending: u64,
+    pub sent: u64,
+    pub dead: u64,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub recipients: Vec<OutboundRecipientStatus>,
+}
+
+/// A stored API response, replayed for a repeated `Idempotency-Key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdempotencyRecord {
+    pub request_hash: String,
+    pub status: u16,
+    pub response: String,
+}
+
 /// Outcome of a greylist check (FR-R6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GreylistDecision {
@@ -177,8 +169,26 @@ impl Database {
         Ok(db)
     }
 
+    /// Current schema version recorded in the database file.
+    pub fn schema_version(&self) -> StoreResult<i64> {
+        let conn = self.lock();
+        Ok(conn.query_row("PRAGMA user_version", [], |row| row.get(0))?)
+    }
+
     fn migrate(&self) -> StoreResult<()> {
         let conn = self.lock();
+        let current: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if current > SCHEMA_VERSION {
+            return Err(StoreError::Other(format!(
+                "database schema version {current} is newer than this binary supports \
+                 ({SCHEMA_VERSION}); refusing to start"
+            )));
+        }
+        if current >= SCHEMA_VERSION {
+            return Ok(());
+        }
+        // Step 1 / base schema. `IF NOT EXISTS` keeps this safe for databases
+        // created before versioning was introduced.
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS messages (
@@ -262,7 +272,91 @@ impl Database {
         ensure_column(&conn, "outbound_queue", "blob_id", "INTEGER")?;
         ensure_column(&conn, "outbound_queue", "envelope_from", "TEXT")?;
         ensure_column(&conn, "outbound_queue", "recipient", "TEXT")?;
+        // Step 2: API idempotency records. Keyed by (token, key) so two
+        // tenants can never read each other's replayed response.
+        if current < 2 {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS idempotency_keys (
+                    token       TEXT    NOT NULL,
+                    key         TEXT    NOT NULL,
+                    request_hash TEXT   NOT NULL,
+                    status      INTEGER NOT NULL,
+                    response    TEXT    NOT NULL,
+                    created_at  INTEGER NOT NULL,
+                    expires_at  INTEGER NOT NULL,
+                    PRIMARY KEY (token, key)
+                );
+                CREATE INDEX IF NOT EXISTS idx_idempotency_expiry
+                    ON idempotency_keys (expires_at);
+                "#,
+            )?;
+        }
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        tracing::info!(
+            from = current,
+            to = SCHEMA_VERSION,
+            "database schema migrated"
+        );
         Ok(())
+    }
+
+    /// Runs SQLite's integrity check. Returns an error describing the first
+    /// problem instead of silently serving a corrupt database.
+    pub fn integrity_check(&self) -> StoreResult<()> {
+        let conn = self.lock();
+        let result: String = conn.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+        if result.eq_ignore_ascii_case("ok") {
+            Ok(())
+        } else {
+            Err(StoreError::Other(format!(
+                "SQLite integrity check failed: {result}"
+            )))
+        }
+    }
+
+    /// Writes a consistent online snapshot of the database to `dest`.
+    ///
+    /// `VACUUM INTO` produces a single-file copy without blocking writers, so
+    /// it is safe to run on a live server. Existing targets are refused to
+    /// avoid overwriting a previous backup by accident.
+    pub fn backup_to(&self, dest: impl AsRef<Path>) -> StoreResult<()> {
+        let dest = dest.as_ref();
+        if dest.exists() {
+            return Err(StoreError::Other(format!(
+                "backup target already exists: {}",
+                dest.display()
+            )));
+        }
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let dest_str = dest.to_str().ok_or_else(|| {
+            StoreError::Other(format!(
+                "backup path is not valid UTF-8: {}",
+                dest.display()
+            ))
+        })?;
+        let conn = self.lock();
+        conn.execute("VACUUM INTO ?1", params![dest_str])?;
+        Ok(())
+    }
+
+    /// Every stored message, oldest first. Used by `anymail verify` and
+    /// backup manifests; not on the serving hot path.
+    pub fn all_messages(&self) -> StoreResult<Vec<StoredMessage>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, mailbox, sender, subject, message_id, maildir_path, size, spf, dkim, dmarc,
+                    attachments, received_at
+             FROM messages ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], row_to_message)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -299,7 +393,9 @@ impl Database {
     ) -> Result<i64, QueueError> {
         self.blocking(move |conn| {
             let ts = now();
-            let batch_id = new_batch_id(ts);
+            // A UUID survives restarts and concurrent processes, unlike a
+            // per-process counter that resets to zero on every boot.
+            let batch_id = uuid::Uuid::new_v4().to_string();
             let tx = conn.transaction()?;
             let blob_id = match blob {
                 Some(data) => {
@@ -745,6 +841,26 @@ impl Database {
         Ok(decision)
     }
 
+    /// Removes dead queue rows older than `max_age` so the queue table does
+    /// not grow without bound. Diagnostics are already in the logs.
+    pub fn purge_dead(&self, max_age: Duration) -> StoreResult<usize> {
+        let conn = self.lock();
+        let cutoff = now() - max_age.as_secs() as i64;
+        let removed = conn.execute(
+            "DELETE FROM outbound_queue WHERE status = 'dead' AND updated_at <= ?1",
+            params![cutoff],
+        )?;
+        // Dead rows keep their raw blob for operator re-arming; once the row
+        // is gone the blob is unreachable and must be reclaimed.
+        conn.execute(
+            "DELETE FROM queue_blobs WHERE id NOT IN (
+                 SELECT DISTINCT blob_id FROM outbound_queue WHERE blob_id IS NOT NULL
+             )",
+            [],
+        )?;
+        Ok(removed)
+    }
+
     /// Removes greylist entries older than `max_age` (housekeeping).
     pub fn purge_greylist(&self, max_age: Duration) -> StoreResult<usize> {
         let conn = self.lock();
@@ -752,6 +868,211 @@ impl Database {
         Ok(conn.execute(
             "DELETE FROM greylist WHERE first_seen <= ?1",
             params![cutoff],
+        )?)
+    }
+
+    /// Returns the batch id assigned to an enqueued row. The API needs it to
+    /// answer `POST /api/v1/messages` without changing the queue trait.
+    pub fn batch_id_for_row(&self, row_id: i64) -> StoreResult<Option<String>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT batch_id FROM outbound_queue WHERE id = ?1",
+                params![row_id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    /// Aggregates every per-recipient row of one submission batch.
+    pub fn outbound_batch(&self, batch_id: &str) -> StoreResult<Option<OutboundBatchStatus>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT COALESCE(recipient, ''), status, attempts, last_error, receipt,
+                    created_at, updated_at
+             FROM outbound_queue WHERE batch_id = ?1 ORDER BY id ASC",
+        )?;
+        let rows = stmt
+            .query_map(params![batch_id], |row| {
+                Ok((
+                    OutboundRecipientStatus {
+                        recipient: row.get(0)?,
+                        status: row.get(1)?,
+                        attempts: row.get::<_, i64>(2)?.max(0) as u32,
+                        last_error: row.get(3)?,
+                        receipt: row.get(4)?,
+                    },
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if rows.is_empty() {
+            return Ok(None);
+        }
+
+        let mut pending = 0u64;
+        let mut sent = 0u64;
+        let mut dead = 0u64;
+        let mut created_at = i64::MAX;
+        let mut updated_at = i64::MIN;
+        let mut recipients = Vec::with_capacity(rows.len());
+        for (recipient, created, updated) in rows {
+            match recipient.status.as_str() {
+                "sent" => sent += 1,
+                "dead" => dead += 1,
+                _ => pending += 1,
+            }
+            created_at = created_at.min(created);
+            updated_at = updated_at.max(updated);
+            recipients.push(recipient);
+        }
+        let total = recipients.len() as u64;
+        Ok(Some(OutboundBatchStatus {
+            batch_id: batch_id.to_owned(),
+            total,
+            pending,
+            sent,
+            dead,
+            created_at,
+            updated_at,
+            recipients,
+        }))
+    }
+
+    /// Fetches a stored idempotent response, dropping it first when expired.
+    pub fn idempotency_get(
+        &self,
+        token: &str,
+        key: &str,
+    ) -> StoreResult<Option<IdempotencyRecord>> {
+        let conn = self.lock();
+        let ts = now();
+        conn.execute(
+            "DELETE FROM idempotency_keys WHERE token = ?1 AND key = ?2 AND expires_at <= ?3",
+            params![token, key, ts],
+        )?;
+        Ok(conn
+            .query_row(
+                "SELECT request_hash, status, response FROM idempotency_keys
+                 WHERE token = ?1 AND key = ?2",
+                params![token, key],
+                |row| {
+                    Ok(IdempotencyRecord {
+                        request_hash: row.get(0)?,
+                        status: row.get::<_, i64>(1)?.clamp(0, u16::MAX as i64) as u16,
+                        response: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    /// Remembers a successful API response for `ttl`.
+    pub fn idempotency_put(
+        &self,
+        token: &str,
+        key: &str,
+        request_hash: &str,
+        status: u16,
+        response: &str,
+        ttl: Duration,
+    ) -> StoreResult<()> {
+        let conn = self.lock();
+        let ts = now();
+        let expires_at = ts + ttl.as_secs().max(1) as i64;
+        conn.execute(
+            "INSERT INTO idempotency_keys
+                 (token, key, request_hash, status, response, created_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(token, key) DO UPDATE SET
+                 request_hash = excluded.request_hash,
+                 status = excluded.status,
+                 response = excluded.response,
+                 created_at = excluded.created_at,
+                 expires_at = excluded.expires_at",
+            params![
+                token,
+                key,
+                request_hash,
+                status as i64,
+                response,
+                ts,
+                expires_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Removes expired idempotency records (hourly housekeeping).
+    pub fn purge_idempotency(&self) -> StoreResult<usize> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "DELETE FROM idempotency_keys WHERE expires_at <= ?1",
+            params![now()],
+        )?)
+    }
+
+    /// Message/account/byte totals for operational status.
+    pub fn summary(&self) -> StoreResult<StoreSummary> {
+        let conn = self.lock();
+        let (messages, message_bytes): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM messages",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let accounts: i64 =
+            conn.query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))?;
+        Ok(StoreSummary {
+            messages: messages.max(0) as u64,
+            accounts: accounts.max(0) as u64,
+            message_bytes: message_bytes.max(0) as u64,
+        })
+    }
+
+    /// Re-arms every permanently failed row of one batch.
+    ///
+    /// Attempts are reset so the refreshed batch gets the full retry budget.
+    /// Returns the number of rows moved back to `pending`.
+    pub fn retry_batch(&self, batch_id: &str) -> StoreResult<usize> {
+        let conn = self.lock();
+        let ts = now();
+        Ok(conn.execute(
+            "UPDATE outbound_queue
+             SET status = 'pending', attempts = 0, next_attempt_at = ?2,
+                 last_error = NULL, updated_at = ?2
+             WHERE batch_id = ?1 AND status = 'dead'",
+            params![batch_id, ts],
+        )?)
+    }
+
+    /// Age in seconds of the oldest pending queue row, if any.
+    pub fn oldest_pending_age_secs(&self) -> StoreResult<Option<u64>> {
+        let conn = self.lock();
+        let oldest: Option<i64> = conn.query_row(
+            "SELECT MIN(next_attempt_at) FROM outbound_queue WHERE status = 'pending'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(oldest.map(|ts| (now() - ts).max(0) as u64))
+    }
+
+    /// Re-arms up to `limit` permanently failed rows, oldest first.
+    ///
+    /// Used by `/_ops/queue/retry` when the operator does not name a batch.
+    pub fn retry_dead(&self, limit: usize) -> StoreResult<usize> {
+        let conn = self.lock();
+        let ts = now();
+        Ok(conn.execute(
+            "UPDATE outbound_queue
+             SET status = 'pending', attempts = 0, next_attempt_at = ?1,
+                 last_error = NULL, updated_at = ?1
+             WHERE id IN (
+                 SELECT id FROM outbound_queue WHERE status = 'dead'
+                 ORDER BY id ASC LIMIT ?2
+             )",
+            params![ts, limit as i64],
         )?)
     }
 }
@@ -810,7 +1131,17 @@ fn finish_queue_row(
             |row| row.get(0),
         )?;
         if remaining == 0 {
-            tx.execute("DELETE FROM queue_blobs WHERE id = ?1", params![blob_id])?;
+            // Keep the blob while a dead row exists so operators can re-arm
+            // the batch (`/_ops/queue/retry`). Purge removes it later.
+            let dead: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM outbound_queue
+                 WHERE blob_id = ?1 AND status = 'dead'",
+                params![blob_id],
+                |row| row.get(0),
+            )?;
+            if dead == 0 {
+                tx.execute("DELETE FROM queue_blobs WHERE id = ?1", params![blob_id])?;
+            }
         }
     }
 
@@ -934,167 +1265,10 @@ impl OutboundQueue for Database {
             .await
     }
 
-    async fn claim_due(&self, limit: usize) -> Result<Vec<QueueItem>, QueueError> {
-        // 300s keeps the historical default for callers that do not care.
-        self.claim_due_lease(limit, 300).await
-    }
-
-    async fn claim_due_with_lease(
-        &self,
-        limit: usize,
-        lease: Duration,
-    ) -> Result<Vec<QueueItem>, QueueError> {
-        self.claim_due_lease(limit, lease.as_secs().max(1) as i64)
-            .await
-    }
-
-    async fn mark_sent(&self, id: i64, receipt: &Receipt) -> Result<Option<DeadBatch>, QueueError> {
-        let receipt = serde_json::json!({
-            "backend": receipt.backend,
-            "message_id": receipt.message_id,
-            "request_id": receipt.request_id,
-            "env_id": receipt.env_id,
-        })
-        .to_string();
-        self.blocking(move |conn| {
-            let tx = conn.transaction()?;
-            tx.execute(
-                "UPDATE outbound_queue
-                 SET status = 'sent', receipt = ?2, last_error = NULL, updated_at = ?3
-                 WHERE id = ?1",
-                params![id, receipt, now()],
-            )?;
-            let dead = finish_queue_row(&tx, id, false)?;
-            tx.commit()?;
-            Ok(dead)
-        })
-        .await
-    }
-
-    async fn mark_sent_with_bounce(
-        &self,
-        id: i64,
-        receipt: &Receipt,
-        bounce_from: Option<&str>,
-    ) -> Result<Option<DeadBatch>, QueueError> {
-        let receipt = serde_json::json!({
-            "backend": receipt.backend,
-            "message_id": receipt.message_id,
-            "request_id": receipt.request_id,
-            "env_id": receipt.env_id,
-        })
-        .to_string();
-        let bounce_from = bounce_from.map(str::to_owned);
-        self.blocking(move |conn| {
-            let tx = conn.transaction()?;
-            tx.execute(
-                "UPDATE outbound_queue
-                 SET status = 'sent', receipt = ?2, last_error = NULL, updated_at = ?3
-                 WHERE id = ?1",
-                params![id, receipt, now()],
-            )?;
-            let dead = finish_queue_row(&tx, id, false)?;
-            if let Some(ref batch) = dead {
-                enqueue_bounce_tx(&tx, batch, bounce_from.as_deref(), now())?;
-            }
-            tx.commit()?;
-            Ok(dead)
-        })
-        .await
-    }
-
-    async fn mark_retry(&self, id: i64, delay: Duration, error: &str) -> Result<(), QueueError> {
-        let error = error.to_owned();
-        self.blocking(move |conn| {
-            let ts = now();
-            conn.execute(
-                "UPDATE outbound_queue
-                 SET next_attempt_at = ?2, last_error = ?3, updated_at = ?4
-                 WHERE id = ?1",
-                params![id, ts + delay.as_secs() as i64, error, ts],
-            )?;
-            Ok(())
-        })
-        .await
-    }
-
-    async fn mark_dead(&self, id: i64, error: &str) -> Result<Option<DeadBatch>, QueueError> {
-        let error = error.to_owned();
-        self.blocking(move |conn| {
-            let tx = conn.transaction()?;
-            tx.execute(
-                "UPDATE outbound_queue
-                 SET status = 'dead', last_error = ?2, updated_at = ?3
-                 WHERE id = ?1",
-                params![id, error, now()],
-            )?;
-            let dead = finish_queue_row(&tx, id, true)?;
-            tx.commit()?;
-            Ok(dead)
-        })
-        .await
-    }
-
-    async fn mark_dead_with_bounce(
-        &self,
-        id: i64,
-        error: &str,
-        bounce_from: Option<&str>,
-    ) -> Result<Option<DeadBatch>, QueueError> {
-        let error = error.to_owned();
-        let bounce_from = bounce_from.map(str::to_owned);
-        self.blocking(move |conn| {
-            let tx = conn.transaction()?;
-            tx.execute(
-                "UPDATE outbound_queue
-                 SET status = 'dead', last_error = ?2, updated_at = ?3
-                 WHERE id = ?1",
-                params![id, error, now()],
-            )?;
-            let dead = finish_queue_row(&tx, id, true)?;
-            if let Some(ref batch) = dead {
-                enqueue_bounce_tx(&tx, batch, bounce_from.as_deref(), now())?;
-            }
-            tx.commit()?;
-            Ok(dead)
-        })
-        .await
-    }
-
-    async fn stats(&self) -> Result<QueueStats, QueueError> {
-        self.blocking(|conn| {
-            let mut stmt =
-                conn.prepare("SELECT status, COUNT(*) FROM outbound_queue GROUP BY status")?;
-            let rows = stmt
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
-                .collect::<Result<Vec<_>, _>>()?;
-            let mut stats = QueueStats::default();
-            for (status, count) in rows {
-                let count = count.max(0) as u64;
-                match QueueStatus::parse(&status) {
-                    Some(QueueStatus::Pending) => stats.pending = count,
-                    Some(QueueStatus::Sent) => stats.sent = count,
-                    Some(QueueStatus::Dead) => stats.dead = count,
-                    None => tracing::warn!(status, "unknown queue status in database"),
-                }
-            }
-            Ok(stats)
-        })
-        .await
-    }
-}
-
-impl Database {
-    /// Claims due rows, hiding them for `lease_secs`.
-    ///
-    /// The invisible lease lets a crashed worker's rows become due again
-    /// without letting a second worker steal a still-running attempt. Callers
-    /// must keep their own delivery timeout strictly below the lease.
-    pub async fn claim_due_lease(
-        &self,
-        limit: usize,
-        lease_secs: i64,
-    ) -> Result<Vec<QueueItem>, QueueError> {
+    async fn claim_due(&self, limit: usize, lease: Duration) -> Result<Vec<QueueItem>, QueueError> {
+        // The lease must outlive the delivery attempt; the worker enforces
+        // this at config validation and passes the same value here.
+        let lease_secs = lease.as_secs().max(1) as i64;
         self.blocking(move |conn| {
             let ts = now();
             let tx = conn.transaction()?;
@@ -1150,84 +1324,81 @@ impl Database {
         .await
     }
 
-    /// Age in seconds of the oldest message still waiting for delivery.
-    ///
-    /// `None` when the queue has no pending rows. Used by `/status/summary`;
-    /// alerting on this value beats alerting on raw depth because it reflects
-    /// actual delivery delay.
-    pub async fn oldest_pending_age_secs(&self) -> StoreResult<Option<u64>> {
-        self.blocking(|conn| {
-            let ts = now();
-            let oldest: Option<i64> = conn
-                .query_row(
-                    "SELECT MIN(next_attempt_at) FROM outbound_queue WHERE status = 'pending'",
-                    [],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            Ok(oldest.map(|at| (ts - at).max(0) as u64))
+    async fn mark_sent(&self, id: i64, receipt: &Receipt) -> Result<Option<DeadBatch>, QueueError> {
+        let receipt = serde_json::json!({
+            "backend": receipt.backend,
+            "message_id": receipt.message_id,
+            "request_id": receipt.request_id,
+            "env_id": receipt.env_id,
         })
-        .await
-        .map_err(|e| StoreError::Other(e.to_string()))
-    }
-
-    /// Moves up to `limit` dead rows back to `pending` with a fresh attempt
-    /// counter, e.g. after a downstream outage was resolved. Returns how many
-    /// rows were requeued.
-    pub async fn retry_dead(&self, limit: usize) -> StoreResult<usize> {
+        .to_string();
         self.blocking(move |conn| {
-            let limit = limit.max(1) as i64;
-            let ts = now();
             let tx = conn.transaction()?;
-            let ids: Vec<i64> = {
-                let mut stmt = tx.prepare(
-                    "SELECT id FROM outbound_queue WHERE status = 'dead'
-                     ORDER BY updated_at ASC LIMIT ?1",
-                )?;
-                let rows = stmt
-                    .query_map(params![limit], |r| r.get(0))?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows
-            };
-            for id in &ids {
-                tx.execute(
-                    "UPDATE outbound_queue
-                     SET status = 'pending', attempts = 0, next_attempt_at = ?2,
-                         last_error = NULL, updated_at = ?2
-                     WHERE id = ?1",
-                    params![id, ts],
-                )?;
-            }
-            tx.commit()?;
-            Ok(ids.len())
-        })
-        .await
-        .map_err(|e| StoreError::Other(e.to_string()))
-    }
-
-    /// Deletes every dead row and returns how many were removed.
-    pub async fn purge_dead(&self) -> StoreResult<usize> {
-        self.blocking(|conn| {
-            let removed = conn.execute("DELETE FROM outbound_queue WHERE status = 'dead'", [])?;
-            Ok(removed)
-        })
-        .await
-        .map_err(|e| StoreError::Other(e.to_string()))
-    }
-
-    /// Deletes dead rows last touched longer than `retention` ago.
-    pub async fn purge_dead_older_than(&self, retention: Duration) -> StoreResult<usize> {
-        let cutoff = now() - retention.as_secs() as i64;
-        self.blocking(move |conn| {
-            let removed = conn.execute(
-                "DELETE FROM outbound_queue WHERE status = 'dead' AND updated_at < ?1",
-                params![cutoff],
+            tx.execute(
+                "UPDATE outbound_queue
+                 SET status = 'sent', receipt = ?2, last_error = NULL, updated_at = ?3
+                 WHERE id = ?1",
+                params![id, receipt, now()],
             )?;
-            Ok(removed)
+            let dead = finish_queue_row(&tx, id, false)?;
+            tx.commit()?;
+            Ok(dead)
         })
         .await
-        .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
+    async fn mark_retry(&self, id: i64, delay: Duration, error: &str) -> Result<(), QueueError> {
+        let error = error.to_owned();
+        self.blocking(move |conn| {
+            let ts = now();
+            conn.execute(
+                "UPDATE outbound_queue
+                 SET next_attempt_at = ?2, last_error = ?3, updated_at = ?4
+                 WHERE id = ?1",
+                params![id, ts + delay.as_secs() as i64, error, ts],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn mark_dead(&self, id: i64, error: &str) -> Result<Option<DeadBatch>, QueueError> {
+        let error = error.to_owned();
+        self.blocking(move |conn| {
+            let tx = conn.transaction()?;
+            tx.execute(
+                "UPDATE outbound_queue
+                 SET status = 'dead', last_error = ?2, updated_at = ?3
+                 WHERE id = ?1",
+                params![id, error, now()],
+            )?;
+            let dead = finish_queue_row(&tx, id, true)?;
+            tx.commit()?;
+            Ok(dead)
+        })
+        .await
+    }
+
+    async fn stats(&self) -> Result<QueueStats, QueueError> {
+        self.blocking(|conn| {
+            let mut stmt =
+                conn.prepare("SELECT status, COUNT(*) FROM outbound_queue GROUP BY status")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut stats = QueueStats::default();
+            for (status, count) in rows {
+                let count = count.max(0) as u64;
+                match QueueStatus::parse(&status) {
+                    Some(QueueStatus::Pending) => stats.pending = count,
+                    Some(QueueStatus::Sent) => stats.sent = count,
+                    Some(QueueStatus::Dead) => stats.dead = count,
+                    None => tracing::warn!(status, "unknown queue status in database"),
+                }
+            }
+            Ok(stats)
+        })
+        .await
     }
 }
 
@@ -1248,6 +1419,48 @@ mod tests {
             text: Some("body".into()),
             html: None,
         }
+    }
+
+    fn sample_received() -> ReceivedMessage {
+        ReceivedMessage {
+            mailbox: "alice@example.com".into(),
+            sender: "bob@remote.org".into(),
+            subject: "backup".into(),
+            message_id: Some("<backup@remote.org>".into()),
+            maildir_path: "/var/mail/example.com/alice/new/1".into(),
+            size: 10,
+            spf: None,
+            dkim: None,
+            dmarc: None,
+            attachments: Vec::new(),
+            received_at: now(),
+        }
+    }
+
+    #[test]
+    fn schema_version_is_recorded_and_databases_are_verified() {
+        let db = db();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        db.integrity_check().unwrap();
+    }
+
+    #[test]
+    fn backup_produces_an_openable_snapshot_and_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = db();
+        db.insert_message(&sample_received()).unwrap();
+
+        let dest = dir.path().join("snapshot.db");
+        db.backup_to(&dest).unwrap();
+        assert!(dest.is_file());
+        assert!(
+            db.backup_to(&dest).is_err(),
+            "an existing backup must not be overwritten"
+        );
+
+        let restored = Database::open(&dest).unwrap();
+        assert_eq!(restored.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(restored.all_messages().unwrap().len(), 1);
     }
 
     #[test]
@@ -1442,7 +1655,7 @@ mod tests {
             .enqueue_raw("you@example.com", &["them@remote.org".into()], raw)
             .await
             .unwrap();
-        let claimed = db.claim_due(10).await.unwrap();
+        let claimed = db.claim_due(10, Duration::from_secs(300)).await.unwrap();
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].id, id);
         match &claimed[0].payload {
@@ -1453,6 +1666,64 @@ mod tests {
             }
             other => panic!("expected raw payload, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn batch_ids_are_unique_across_enqueues() {
+        let db = db();
+        for subject in ["a", "b"] {
+            db.enqueue(Mail {
+                from: "you@example.com".into(),
+                from_alias: None,
+                to: vec!["them@remote.org".into()],
+                subject: subject.into(),
+                text: Some("body".into()),
+                html: None,
+            })
+            .await
+            .unwrap();
+        }
+        let conn = db.lock();
+        let mut stmt = conn
+            .prepare("SELECT DISTINCT batch_id FROM outbound_queue")
+            .unwrap();
+        let ids: Vec<String> = stmt
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        // UUIDs, not timestamp+counter values.
+        assert!(ids.iter().all(|id| id.len() == 36), "{ids:?}");
+    }
+
+    #[test]
+    fn purge_dead_respects_retention_and_keeps_pending_rows() {
+        let db = db();
+        {
+            let conn = db.lock();
+            let old = now() - 10_000;
+            for (status, updated_at) in [("dead", old), ("dead", now()), ("pending", old)] {
+                conn.execute(
+                    "INSERT INTO outbound_queue
+                         (envelope, status, attempts, next_attempt_at, created_at, updated_at)
+                     VALUES ('{}', ?1, 0, 0, ?2, ?2)",
+                    params![status, updated_at],
+                )
+                .unwrap();
+            }
+        }
+        let removed = db.purge_dead(Duration::from_secs(5_000)).unwrap();
+        assert_eq!(removed, 1, "only the expired dead row is purged");
+        let conn = db.lock();
+        let dead: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM outbound_queue WHERE status = 'dead'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(dead, 1);
     }
 
     #[tokio::test]
@@ -1478,7 +1749,7 @@ mod tests {
         .unwrap();
 
         // Four independent rows, each with a single recipient.
-        let claimed = db.claim_due(10).await.unwrap();
+        let claimed = db.claim_due(10, Duration::from_secs(300)).await.unwrap();
         assert_eq!(claimed.len(), 4);
         let mut recipients: Vec<String> = claimed
             .iter()
@@ -1517,7 +1788,7 @@ mod tests {
             .unwrap();
         assert_eq!(blobs, 1, "both rows share a single raw blob");
 
-        let items = db.claim_due(10).await.unwrap();
+        let items = db.claim_due(10, Duration::from_secs(300)).await.unwrap();
         assert_eq!(items.len(), 2);
         // First terminal row must not bounce yet.
         assert!(db
@@ -1544,7 +1815,16 @@ mod tests {
             .lock()
             .query_row("SELECT COUNT(*) FROM queue_blobs", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(blobs, 0, "blob is removed once every row is terminal");
+        assert_eq!(
+            blobs, 1,
+            "blob is retained while dead rows can still be retried"
+        );
+        db.purge_dead(Duration::ZERO).unwrap();
+        let blobs: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM queue_blobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(blobs, 0, "purging dead rows reclaims the blob");
     }
 
     #[tokio::test]
@@ -1557,7 +1837,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let items = db.claim_due(10).await.unwrap();
+        let items = db.claim_due(10, Duration::from_secs(300)).await.unwrap();
         assert!(db.mark_dead(items[0].id, "550").await.unwrap().is_none());
         let batch = db
             .mark_sent(items[1].id, &Receipt::default())
@@ -1606,7 +1886,7 @@ mod tests {
         let id = db.enqueue(sample_mail()).await.unwrap();
         assert_eq!(db.stats().await.unwrap().pending, 1);
 
-        let claimed = db.claim_due(10).await.unwrap();
+        let claimed = db.claim_due(10, Duration::from_secs(300)).await.unwrap();
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].id, id);
         assert_eq!(claimed[0].attempts, 1);
@@ -1616,7 +1896,11 @@ mod tests {
         }
 
         // Claimed messages are leased: a second scan must not return them.
-        assert!(db.claim_due(10).await.unwrap().is_empty());
+        assert!(db
+            .claim_due(10, Duration::from_secs(300))
+            .await
+            .unwrap()
+            .is_empty());
 
         db.mark_sent(
             id,
@@ -1639,7 +1923,13 @@ mod tests {
         let db = db();
         let retry_id = db.enqueue(sample_mail()).await.unwrap();
         let dead_id = db.enqueue(sample_mail()).await.unwrap();
-        assert_eq!(db.claim_due(10).await.unwrap().len(), 2);
+        assert_eq!(
+            db.claim_due(10, Duration::from_secs(300))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
 
         db.mark_retry(retry_id, Duration::from_secs(3600), "temp fail")
             .await
@@ -1651,7 +1941,11 @@ mod tests {
         assert_eq!(stats.pending, 1);
 
         // The retried message is not due yet.
-        assert!(db.claim_due(10).await.unwrap().is_empty());
+        assert!(db
+            .claim_due(10, Duration::from_secs(300))
+            .await
+            .unwrap()
+            .is_empty());
         {
             let conn = db.lock();
             conn.execute(
@@ -1660,7 +1954,7 @@ mod tests {
             )
             .unwrap();
         }
-        let claimed = db.claim_due(10).await.unwrap();
+        let claimed = db.claim_due(10, Duration::from_secs(300)).await.unwrap();
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].attempts, 2);
         match &claimed[0].payload {
@@ -1679,126 +1973,120 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oldest_pending_age_tracks_the_queue() {
+    async fn outbound_batch_aggregates_recipients() {
         let db = db();
-        assert_eq!(db.oldest_pending_age_secs().await.unwrap(), None);
-
-        let id = db.enqueue(sample_mail()).await.unwrap();
-        let age = db.oldest_pending_age_secs().await.unwrap().unwrap();
-        assert!(age < 5, "fresh queue age {age}");
-
-        // Backdate the scheduled attempt to simulate a stuck delivery.
-        {
-            let conn = db.lock();
-            conn.execute(
-                "UPDATE outbound_queue SET next_attempt_at = ?2 WHERE id = ?1",
-                params![id, now() - 400],
-            )
+        let row = db
+            .enqueue(Mail {
+                from: "you@example.com".into(),
+                from_alias: None,
+                to: vec!["a@remote.org".into(), "b@remote.org".into()],
+                subject: "batch".into(),
+                text: Some("body".into()),
+                html: None,
+            })
+            .await
             .unwrap();
-        }
-        let age = db.oldest_pending_age_secs().await.unwrap().unwrap();
-        assert!(age >= 400, "backdated age {age}");
-    }
+        let batch_id = db.batch_id_for_row(row).unwrap().expect("batch id");
 
-    #[tokio::test]
-    async fn dead_rows_can_be_retried_and_purged() {
-        let db = db();
-        let a = db.enqueue(sample_mail()).await.unwrap();
-        let b = db.enqueue(sample_mail()).await.unwrap();
-        db.claim_due(10).await.unwrap();
-        db.mark_dead(a, "permanent").await.unwrap();
-        db.mark_dead(b, "permanent").await.unwrap();
-        assert_eq!(db.stats().await.unwrap().dead, 2);
+        let status = db.outbound_batch(&batch_id).unwrap().expect("batch");
+        assert_eq!(status.total, 2);
+        assert_eq!(status.pending, 2);
+        assert_eq!(status.sent, 0);
+        assert_eq!(status.dead, 0);
+        assert_eq!(status.recipients.len(), 2);
 
-        // Retry one row: it leaves the dead state and becomes due immediately.
-        assert_eq!(db.retry_dead(1).await.unwrap(), 1);
-        let stats = db.stats().await.unwrap();
-        assert_eq!(stats.dead, 1);
-        assert_eq!(stats.pending, 1);
-        assert_eq!(db.claim_due(10).await.unwrap().len(), 1);
-
-        // Purge removes the remaining dead row.
-        assert_eq!(db.purge_dead().await.unwrap(), 1);
-        assert_eq!(db.purge_dead().await.unwrap(), 0);
-    }
-
-    #[tokio::test]
-    async fn batch_ids_are_unique_across_enqueues() {
-        let db = db();
-        db.enqueue(sample_mail()).await.unwrap();
-        db.enqueue(sample_mail()).await.unwrap();
-        let batch_ids: Vec<String> = {
+        let ids: Vec<i64> = {
             let conn = db.lock();
             let mut stmt = conn
-                .prepare("SELECT batch_id FROM outbound_queue ORDER BY id")
+                .prepare("SELECT id FROM outbound_queue WHERE batch_id = ?1 ORDER BY id")
                 .unwrap();
-            stmt.query_map([], |r| r.get(0))
+            stmt.query_map(params![batch_id], |r| r.get(0))
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap()
         };
-        assert_eq!(batch_ids.len(), 2);
-        assert_ne!(batch_ids[0], batch_ids[1]);
-        assert!(batch_ids.iter().all(|id| id.starts_with('b')));
+        db.mark_sent(ids[0], &Receipt::default()).await.unwrap();
+        db.mark_dead(ids[1], "550 no such user").await.unwrap();
+
+        let status = db.outbound_batch(&batch_id).unwrap().expect("batch");
+        assert_eq!(status.pending, 0);
+        assert_eq!(status.sent, 1);
+        assert_eq!(status.dead, 1);
+        assert!(status
+            .recipients
+            .iter()
+            .any(|r| r.last_error.as_deref() == Some("550 no such user")));
+        assert!(db.outbound_batch("missing-batch").unwrap().is_none());
     }
 
-    #[tokio::test]
-    async fn dead_status_and_bounce_commit_together() {
+    #[test]
+    fn idempotency_records_are_tenant_scoped_and_expire() {
         let db = db();
-        let id = db.enqueue(sample_mail()).await.unwrap();
-        assert_eq!(db.claim_due(10).await.unwrap().len(), 1);
+        let hash = "sha256:abc";
+        db.idempotency_put(
+            "token-a",
+            "key-1",
+            hash,
+            202,
+            r#"{"ok":true}"#,
+            Duration::from_secs(3600),
+        )
+        .unwrap();
 
-        let dead = db
-            .mark_dead_with_bounce(id, "permanent", None)
-            .await
+        let record = db
+            .idempotency_get("token-a", "key-1")
             .unwrap()
-            .expect("last recipient yields a batch");
-        assert_eq!(dead.recipients, vec!["them@remote.org".to_string()]);
+            .expect("stored");
+        assert_eq!(record.status, 202);
+        assert_eq!(record.request_hash, hash);
+        assert_eq!(record.response, r#"{"ok":true}"#);
 
-        // The dead row and the DSN row are both visible: they committed in
-        // the same transaction.
-        let stats = db.stats().await.unwrap();
-        assert_eq!(stats.dead, 1);
-        assert_eq!(stats.pending, 1);
+        // Another tenant must not see the response.
+        assert!(db.idempotency_get("token-b", "key-1").unwrap().is_none());
 
-        let bounce = db.claim_due(10).await.unwrap();
-        assert_eq!(bounce.len(), 1);
-        match &bounce[0].payload {
-            QueuePayload::Raw { from, to, data } => {
-                assert!(from.starts_with("MAILER-DAEMON@"), "{from}");
-                assert_eq!(to, &vec!["you@example.com".to_string()]);
-                assert!(!data.is_empty(), "DSN body must be stored");
-            }
-            other => panic!("expected raw DSN, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn dead_rows_expire_after_retention() {
-        let db = db();
-        let old = db.enqueue(sample_mail()).await.unwrap();
-        db.claim_due(10).await.unwrap();
-        db.mark_dead(old, "permanent").await.unwrap();
+        // Expired records are dropped on read.
+        db.idempotency_put("token-a", "key-2", hash, 202, "{}", Duration::from_secs(1))
+            .unwrap();
         {
             let conn = db.lock();
             conn.execute(
-                "UPDATE outbound_queue SET updated_at = ?2 WHERE id = ?1",
-                params![old, now() - 7200],
+                "UPDATE idempotency_keys SET expires_at = ?1 WHERE key = 'key-2'",
+                params![now() - 1],
             )
             .unwrap();
         }
+        assert!(db.idempotency_get("token-a", "key-2").unwrap().is_none());
+        assert_eq!(db.purge_idempotency().unwrap(), 0);
+    }
 
-        let fresh = db.enqueue(sample_mail()).await.unwrap();
-        db.claim_due(10).await.unwrap();
-        db.mark_dead(fresh, "permanent").await.unwrap();
+    #[tokio::test]
+    async fn summary_and_dead_batch_retry() {
+        let db = db();
+        db.insert_message(&sample_received()).unwrap();
+        let accounts_before = db.summary().unwrap().accounts;
 
-        // Only the row older than the retention window is removed.
+        let row = db.enqueue(sample_mail()).await.unwrap();
+        let batch_id = db.batch_id_for_row(row).unwrap().expect("batch");
         assert_eq!(
-            db.purge_dead_older_than(Duration::from_secs(3600))
+            db.claim_due(10, Duration::from_secs(300))
                 .await
-                .unwrap(),
+                .unwrap()
+                .len(),
             1
         );
-        assert_eq!(db.stats().await.unwrap().dead, 1);
+        db.mark_dead(row, "550").await.unwrap();
+
+        let summary = db.summary().unwrap();
+        assert_eq!(summary.messages, 1);
+        assert_eq!(summary.message_bytes, 10);
+        assert_eq!(summary.accounts, accounts_before);
+
+        assert_eq!(db.retry_batch(&batch_id).unwrap(), 1);
+        let status = db.outbound_batch(&batch_id).unwrap().unwrap();
+        assert_eq!(status.pending, 1);
+        assert_eq!(status.dead, 0);
+        assert_eq!(status.recipients[0].attempts, 0);
+        // Nothing dead left to re-arm.
+        assert_eq!(db.retry_batch(&batch_id).unwrap(), 0);
     }
 }

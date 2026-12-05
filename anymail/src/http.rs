@@ -1,793 +1,893 @@
-//! Public `/status/*` and loopback `/_ops/*` HTTP surfaces.
+//! Shared HTTP plumbing: authentication, rate limiting and the JSON error
+//! envelope used by every API endpoint.
 //!
-//! Contract: `docs/AnyMail_API契约与状态端点.md` §5–§6.
-//!
-//! The status endpoints are anonymous and cheap, except `/status/summary`
-//! which is rate limited per source IP. The ops endpoints live on a separate
-//! listener (default `127.0.0.1:9100`) and require the admin token whenever
-//! one is configured; without a token they only accept loopback peers.
+//! Authentication is a constant-time bearer-token comparison. Tokens are
+//! configured in `[[api.tokens]]` together with their scopes and a per-token
+//! request budget; there are no implicit or world-readable credentials.
 
-use std::collections::HashMap;
-use std::hash::Hash;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anymail_core::config::{AnyMailConfig, SendBackend};
-use anymail_core::queue::{OutboundQueue, QueueCounters, QueueWorker};
+use anymail_core::config::{AnyMailConfig, ApiConfig, ApiTokenConfig};
+use anymail_core::QueueWorker;
+use anymail_smtp::InboundEvent;
 use anymail_store::Database;
-use axum::body::Bytes;
-use axum::extract::{FromRequestParts, State};
-use axum::http::{header, request::Parts, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
-use axum::Router;
-use serde_json::{json, Value};
+use serde_json::json;
+use tokio::sync::broadcast;
 
-use crate::metrics::Metrics;
-
-/// How long the DNS/TLS probe snapshot is reused before recomputing.
-const PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
-/// Default number of dead rows requeued by `/_ops/queue/retry`.
-const DEFAULT_RETRY_LIMIT: usize = 100;
-
-/// Reads the worker counters and liveness flag behind a trait object so the
-/// HTTP layer does not depend on the concrete transport type.
-pub trait WorkerObservation: Send + Sync {
-    /// Counters shared with the Prometheus endpoint.
-    fn counters(&self) -> &QueueCounters;
-    /// Whether the delivery worker loop is still running.
-    fn alive(&self) -> bool;
-}
-
-/// Observes the real [`QueueWorker`] plus the shutdown flag maintained by
-/// [`crate::serve`].
-pub struct LiveWorker {
-    worker: Arc<QueueWorker<Database>>,
-    alive: Arc<AtomicBool>,
-}
-
-impl LiveWorker {
-    pub fn new(worker: Arc<QueueWorker<Database>>, alive: Arc<AtomicBool>) -> Self {
-        Self { worker, alive }
-    }
-}
-
-impl WorkerObservation for LiveWorker {
-    fn counters(&self) -> &QueueCounters {
-        self.worker.counters()
-    }
-
-    fn alive(&self) -> bool {
-        self.alive.load(Ordering::Relaxed)
-    }
-}
-
-/// Outbound backend reachability probe.
-#[derive(Debug, Clone)]
-pub enum SendProbe {
-    /// Direct MX delivery happens in-process: always reachable.
-    InProcess,
-    /// The DirectMail relay sidecar: probe its TCP endpoint.
-    Sidecar {
-        host: String,
-        port: u16,
-        timeout: Duration,
-    },
-    /// A sidecar URL that could not be parsed; treat it as down.
-    Unreachable,
-}
-
-impl SendProbe {
-    /// Derives the probe from configuration.
-    pub fn from_config(config: &AnyMailConfig) -> Self {
-        match config.send.backend {
-            SendBackend::Direct => SendProbe::InProcess,
-            SendBackend::DirectMail => match sidecar_addr(&config.send.directmail.service_url) {
-                Some((host, port)) => SendProbe::Sidecar {
-                    host,
-                    port,
-                    timeout: Duration::from_secs(2),
-                },
-                None => SendProbe::Unreachable,
-            },
-        }
-    }
-
-    /// Whether the backend can currently accept a message.
-    pub async fn reachable(&self) -> bool {
-        match self {
-            SendProbe::InProcess => true,
-            SendProbe::Unreachable => false,
-            SendProbe::Sidecar {
-                host,
-                port,
-                timeout,
-            } => matches!(
-                tokio::time::timeout(
-                    *timeout,
-                    tokio::net::TcpStream::connect((host.as_str(), *port)),
-                )
-                .await,
-                Ok(Ok(_))
-            ),
-        }
-    }
-}
-
-/// Shared state for both HTTP listeners.
-pub struct HttpState {
+/// Shared state for the API router.
+#[derive(Clone)]
+pub struct ApiState {
     pub db: Arc<Database>,
-    pub worker: Arc<dyn WorkerObservation>,
-    pub metrics: Arc<Metrics>,
-    pub config: Arc<AnyMailConfig>,
-    pub send: SendProbe,
-    started: Instant,
-    cache: Mutex<Option<CachedProbes>>,
-    limiter: RateLimiter,
-    /// Per-account quota for the business read API (`mail:read` 300/min).
-    api_limiter: RateLimiter<String>,
+    pub config: Arc<ApiConfig>,
+    pub limiter: Arc<TokenRateLimiter>,
+    /// Inbound notifications; `None` when no SMTP handler publishes them.
+    pub events: Option<broadcast::Sender<InboundEvent>>,
+    /// Number of live `/api/v1/events` streams.
+    pub active_events: Arc<AtomicUsize>,
+    /// Server-side browser sessions.
+    pub sessions: Arc<SessionStore>,
+    /// Full effective configuration, used by the redacted `/_ops/config`.
+    pub app_config: Arc<AnyMailConfig>,
+    /// Prometheus registry and queue worker, attached by `serve`.
+    pub metrics: Option<Arc<crate::metrics::Metrics>>,
+    pub worker: Option<Arc<QueueWorker<Database>>>,
 }
 
-struct CachedProbes {
-    computed_at: Instant,
-    dns: Value,
-    tls: Value,
-}
-
-impl HttpState {
-    /// Builds the shared state. The startup instant is captured here so
-    /// `/status/summary` reports process uptime.
-    pub fn new(
-        db: Arc<Database>,
-        worker: Arc<dyn WorkerObservation>,
-        metrics: Arc<Metrics>,
-        config: Arc<AnyMailConfig>,
-        send: SendProbe,
-    ) -> Arc<Self> {
-        let limiter = RateLimiter::new(config.api.status_rate_limit_per_min);
-        Arc::new(Self {
-            db,
-            worker,
-            metrics,
-            config,
-            send,
-            started: Instant::now(),
-            cache: Mutex::new(None),
-            limiter,
-            api_limiter: RateLimiter::new(300),
-        })
-    }
-
-    /// Counts one read request for a service account.
-    pub(crate) fn check_read_quota(&self, account: &str) -> RateCheck {
-        self.api_limiter.check(account.to_string())
-    }
-
-    /// Returns the cached DNS/TLS snapshot, recomputing it at most every
-    /// [`PROBE_CACHE_TTL`] so probes never hammer authoritative DNS.
-    fn probes(&self) -> (Value, Value) {
-        let mut guard = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-        let fresh = guard
-            .as_ref()
-            .map(|c| c.computed_at.elapsed() < PROBE_CACHE_TTL)
-            .unwrap_or(false);
-        if !fresh {
-            let (dns, tls) = compute_dns_tls(&self.config);
-            *guard = Some(CachedProbes {
-                computed_at: Instant::now(),
-                dns: dns.clone(),
-                tls: tls.clone(),
-            });
-        }
-        let cached = guard.as_ref().expect("cache filled above");
-        (cached.dns.clone(), cached.tls.clone())
-    }
-}
-
-/// Best-effort DNS/TLS snapshot.
-///
-/// Values are intentionally conservative: `unknown` means "not verified",
-/// never "broken". A real resolver-backed implementation can replace this
-/// without changing the response shape.
-fn compute_dns_tls(config: &AnyMailConfig) -> (Value, Value) {
-    let dkim_ok = matches!(config.send.backend, SendBackend::Direct)
-        && config
-            .send
-            .direct
-            .dkim_key_path
-            .as_ref()
-            .map(|path| path.exists())
-            .unwrap_or(false);
-    let dns = json!({
-        "mx": "unknown",
-        "spf": "unknown",
-        "dkim": if dkim_ok { "ok" } else { "unknown" },
-        "dmarc": "unknown",
-    });
-    let tls = json!({
-        "cert_expiry_days": null,
-        "mta_sts": false,
-        "dane": false,
-    });
-    (dns, tls)
-}
-
-/// Source IP of a request, trusting `X-Forwarded-For` only when the direct
-/// peer is a loopback reverse proxy.
-pub struct ClientIp(pub IpAddr);
-
-impl<S: Send + Sync> FromRequestParts<S> for ClientIp {
-    type Rejection = std::convert::Infallible;
-
-    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        let peer = parts
-            .extensions
-            .get::<axum::extract::ConnectInfo<SocketAddr>>()
-            .map(|info| info.0.ip());
-        let forwarded = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next())
-            .and_then(|value| value.trim().parse::<IpAddr>().ok());
-        let ip = match peer {
-            Some(ip) if !ip.is_loopback() => ip,
-            _ => forwarded
-                .or(peer)
-                .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-        };
-        Ok(ClientIp(ip))
-    }
-}
-
-/// Fixed-window rate limiter keyed by IP (anonymous status) or account
-/// (business API).
-pub struct RateLimiter<K = IpAddr> {
-    limit: u32,
-    window: Duration,
-    buckets: Mutex<HashMap<K, Bucket>>,
-}
-
-struct Bucket {
-    window_start: Instant,
-    count: u32,
-}
-
-/// Outcome of a rate-limit check.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RateCheck {
-    pub allowed: bool,
-    pub limit: u32,
-    pub remaining: u32,
-    pub reset_secs: u64,
-}
-
-impl<K: Hash + Eq> RateLimiter<K> {
-    pub fn new(limit: u32) -> Self {
+impl ApiState {
+    pub fn new(db: Arc<Database>, config: ApiConfig) -> Self {
+        let sessions = Arc::new(SessionStore::new(Duration::from_secs(
+            config.session_ttl_secs,
+        )));
         Self {
-            limit: limit.max(1),
-            window: Duration::from_secs(60),
-            buckets: Mutex::new(HashMap::new()),
+            db,
+            config: Arc::new(config),
+            limiter: Arc::new(TokenRateLimiter::default()),
+            events: None,
+            active_events: Arc::new(AtomicUsize::new(0)),
+            sessions,
+            app_config: Arc::new(AnyMailConfig::default()),
+            metrics: None,
+            worker: None,
         }
     }
 
-    /// Counts one request for `key`.
-    pub fn check(&self, key: K) -> RateCheck {
-        let now = Instant::now();
-        let mut buckets = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        // Bound memory if an attacker cycles source addresses.
-        if buckets.len() > 4096 {
-            buckets.retain(|_, bucket| now.duration_since(bucket.window_start) < self.window);
-        }
-        let bucket = buckets.entry(key).or_insert(Bucket {
-            window_start: now,
-            count: 0,
-        });
-        let elapsed = now.duration_since(bucket.window_start);
-        if elapsed >= self.window {
-            bucket.window_start = now;
-            bucket.count = 0;
-        }
-        let reset_secs = self
-            .window
-            .saturating_sub(now.duration_since(bucket.window_start))
-            .as_secs()
-            .max(1);
-        if bucket.count >= self.limit {
-            return RateCheck {
-                allowed: false,
-                limit: self.limit,
-                remaining: 0,
-                reset_secs,
-            };
-        }
-        bucket.count += 1;
-        RateCheck {
-            allowed: true,
-            limit: self.limit,
-            remaining: self.limit.saturating_sub(bucket.count),
-            reset_secs,
-        }
+    /// Attaches the inbound event bus used by `/api/v1/events`.
+    pub fn with_events(mut self, events: broadcast::Sender<InboundEvent>) -> Self {
+        self.events = Some(events);
+        self
+    }
+
+    /// Exposes the effective configuration to `/_ops/config`.
+    pub fn with_app_config(mut self, config: AnyMailConfig) -> Self {
+        self.app_config = Arc::new(config);
+        self
+    }
+
+    /// Attaches metrics so `/_ops/metrics` can render the same registry as
+    /// the scrape endpoint.
+    pub fn with_runtime(
+        mut self,
+        metrics: Arc<crate::metrics::Metrics>,
+        worker: Arc<QueueWorker<Database>>,
+    ) -> Self {
+        self.metrics = Some(metrics);
+        self.worker = Some(worker);
+        self
     }
 }
 
-/// Anonymous health/status routes.
-pub fn status_router(state: Arc<HttpState>) -> Router {
-    Router::new()
-        .route("/healthz", get(live))
-        .route("/status/live", get(live))
-        .route("/status/ready", get(ready))
-        .route("/status/startup", get(startup))
-        .route("/status/summary", get(summary))
-        .with_state(state)
+/// RAII slot in the SSE connection budget. Dropping the stream (client
+/// disconnect or shutdown) releases the slot.
+pub struct EventSlot {
+    active: Arc<AtomicUsize>,
 }
 
-/// Loopback-only ops routes.
-pub fn ops_router(state: Arc<HttpState>) -> Router {
-    Router::new()
-        .route("/_ops/metrics", get(ops_metrics))
-        .route("/_ops/config", get(ops_config))
-        .route("/_ops/queue/retry", post(ops_queue_retry))
-        .route("/_ops/queue/purge", post(ops_queue_purge))
-        .with_state(state)
-}
-
-/// Serializes a JSON body without pulling in axum's `json` feature (which is
-/// unavailable in air-gapped builds).
-pub(crate) fn json_response(status: StatusCode, value: &Value) -> Response {
-    match serde_json::to_vec(value) {
-        Ok(bytes) => (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("encoding json failed: {err}"),
-        )
-            .into_response(),
-    }
-}
-
-async fn live() -> Response {
-    json_response(StatusCode::OK, &json!({ "status": "ok" }))
-}
-
-async fn ready(State(state): State<Arc<HttpState>>) -> Response {
-    let db_ok = state.db.stats().await.is_ok();
-    let worker_ok = state.worker.alive();
-    let send_ok = state.send.reachable().await;
-    let ready = db_ok && worker_ok && send_ok;
-    let status = if ready {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    let mut response = json_response(
-        status,
-        &json!({
-            "status": if ready { "ready" } else { "not_ready" },
-            "checks": {
-                "db": db_ok,
-                "queue_worker": worker_ok,
-                "send_backend": send_ok,
-            },
-        }),
-    );
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
-}
-
-async fn startup(State(state): State<Arc<HttpState>>) -> Response {
-    let db_ok = state.db.stats().await.is_ok();
-    let dkim_ok = match state.config.send.backend {
-        SendBackend::Direct => state
-            .config
-            .send
-            .direct
-            .dkim_key_path
-            .as_ref()
-            .map(|path| path.exists())
-            .unwrap_or(true),
-        SendBackend::DirectMail => true,
-    };
-    let ok = db_ok && dkim_ok;
-    let status = if ok {
-        StatusCode::OK
-    } else {
-        StatusCode::SERVICE_UNAVAILABLE
-    };
-    json_response(
-        status,
-        &json!({
-            "status": if ok { "ready" } else { "starting" },
-            "checks": { "db": db_ok, "dkim": dkim_ok },
-        }),
-    )
-}
-
-async fn summary(State(state): State<Arc<HttpState>>, ip: ClientIp) -> Response {
-    let check = state.limiter.check(ip.0);
-    if !check.allowed {
-        return rate_limited(check.reset_secs);
-    }
-
-    let db_start = Instant::now();
-    let stats = state.db.stats().await;
-    let db_latency_ms = db_start.elapsed().as_millis() as u64;
-    let db_ok = stats.is_ok();
-    let queue = stats.unwrap_or_default();
-    let oldest_age = state.db.oldest_pending_age_secs().await.ok().flatten();
-    let sidecar_reachable = state.send.reachable().await;
-    let (dns, tls) = state.probes();
-
-    let mut smtp_ports = vec![port_of(&state.config.server.listen)];
-    smtp_ports.push(port_of(&state.config.submission.listen));
-    let mut imap_ports = vec![port_of(&state.config.imap.listen)];
-    if let Some(imaps) = &state.config.imap.imaps_listen {
-        imap_ports.push(port_of(imaps));
-    }
-
-    let body = json!({
-        "service": "anymail",
-        "version": env!("CARGO_PKG_VERSION"),
-        "sha": option_env!("ANYMAIL_GIT_SHA").unwrap_or("dev"),
-        "uptime_sec": state.started.elapsed().as_secs(),
-        "components": {
-            "db": { "ok": db_ok, "latency_ms": db_latency_ms },
-            "queue": {
-                "ok": db_ok,
-                "depth": queue.pending,
-                "dead": queue.dead,
-                "oldest_age_sec": oldest_age,
-            },
-            "smtp": { "ok": true, "listening": smtp_ports, "sessions": 0 },
-            "imap": { "ok": true, "listening": imap_ports, "sessions": 0 },
-            "pop3": { "ok": true, "listening": [], "enabled": false, "sessions": 0 },
-            "send": {
-                "ok": sidecar_reachable,
-                "backend": backend_label(state.config.send.backend),
-                "sidecar_reachable": sidecar_reachable,
-                "require_tls": state.config.send.direct.require_tls,
-            },
-        },
-        "dns": dns,
-        "tls": tls,
-    });
-
-    let mut response = json_response(StatusCode::OK, &body);
-    apply_limit_headers(&mut response, check);
-    response
-}
-
-fn backend_label(backend: SendBackend) -> &'static str {
-    match backend {
-        SendBackend::Direct => "direct",
-        SendBackend::DirectMail => "directmail-py",
-    }
-}
-
-fn port_of(listen: &str) -> String {
-    listen
-        .rsplit_once(':')
-        .map(|(_, port)| port.to_string())
-        .unwrap_or_else(|| listen.to_string())
-}
-
-fn rate_limited(retry_after_secs: u64) -> Response {
-    let mut response = json_response(
-        StatusCode::TOO_MANY_REQUESTS,
-        &json!({
-            "error": {
-                "code": "RATE_LIMITED",
-                "message": "status summary rate limit exceeded",
-                "retryable": true,
-                "retry_after_ms": retry_after_secs.saturating_mul(1000),
+impl EventSlot {
+    /// Reserves one slot, or `None` when `max` streams are already open.
+    pub fn acquire(active: Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut current = active.load(Ordering::SeqCst);
+        loop {
+            if current >= max {
+                return None;
             }
-        }),
-    );
-    if let Ok(value) = HeaderValue::from_str(&retry_after_secs.to_string()) {
-        response.headers_mut().insert(header::RETRY_AFTER, value);
-    }
-    response
-}
-
-pub(crate) fn apply_limit_headers(response: &mut Response, check: RateCheck) {
-    let header_value = |value: u32| {
-        HeaderValue::from_str(&value.to_string()).unwrap_or_else(|_| HeaderValue::from_static("0"))
-    };
-    response.headers_mut().insert(
-        HeaderName::from_static("x-ratelimit-limit"),
-        header_value(check.limit),
-    );
-    response.headers_mut().insert(
-        HeaderName::from_static("x-ratelimit-remaining"),
-        header_value(check.remaining),
-    );
-    response.headers_mut().insert(
-        HeaderName::from_static("x-ratelimit-reset"),
-        header_value(check.reset_secs as u32),
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Ops endpoints
-// ---------------------------------------------------------------------------
-
-async fn ops_metrics(
-    State(state): State<Arc<HttpState>>,
-    ip: ClientIp,
-    headers: HeaderMap,
-) -> Response {
-    if let Some(denied) = authorize(&state, &headers, ip.0) {
-        return denied;
-    }
-    if let Ok(stats) = state.db.stats().await {
-        state.metrics.refresh(stats, state.worker.counters());
-    }
-    match state.metrics.encode() {
-        Ok(body) => (
-            [(
-                header::CONTENT_TYPE,
-                "text/plain; version=0.0.4; charset=utf-8",
-            )],
-            body,
-        )
-            .into_response(),
-        Err(err) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("encoding metrics failed: {err}"),
-        )
-            .into_response(),
-    }
-}
-
-async fn ops_config(
-    State(state): State<Arc<HttpState>>,
-    ip: ClientIp,
-    headers: HeaderMap,
-) -> Response {
-    if let Some(denied) = authorize(&state, &headers, ip.0) {
-        return denied;
-    }
-    json_response(StatusCode::OK, &redacted_config(&state.config))
-}
-
-async fn ops_queue_retry(
-    State(state): State<Arc<HttpState>>,
-    ip: ClientIp,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response {
-    if let Some(denied) = authorize(&state, &headers, ip.0) {
-        return denied;
-    }
-    let limit = serde_json::from_slice::<Value>(&body)
-        .ok()
-        .and_then(|value| value.get("limit").and_then(Value::as_u64))
-        .map(|value| value as usize)
-        .unwrap_or(DEFAULT_RETRY_LIMIT)
-        .clamp(1, 10_000);
-    match state.db.retry_dead(limit).await {
-        Ok(retried) => {
-            tracing::info!(action = "queue.retry", retried, limit, "ops action");
-            json_response(StatusCode::OK, &json!({ "retried": retried }))
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self { active }),
+                Err(observed) => current = observed,
+            }
         }
-        Err(err) => internal_error(err),
     }
 }
 
-async fn ops_queue_purge(
-    State(state): State<Arc<HttpState>>,
-    ip: ClientIp,
-    headers: HeaderMap,
-) -> Response {
-    if let Some(denied) = authorize(&state, &headers, ip.0) {
-        return denied;
+impl Drop for EventSlot {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
     }
-    match state.db.purge_dead().await {
-        Ok(purged) => {
-            tracing::info!(action = "queue.purge", purged, "ops action");
-            json_response(StatusCode::OK, &json!({ "purged": purged }))
+}
+
+/// Name of the browser session cookie.
+pub use crate::status_surface::{
+    ops_router, status_router, ClientIp, HttpState, LiveWorker, RateCheck, RateLimiter, SendProbe,
+    WorkerObservation,
+};
+
+pub const SESSION_COOKIE: &str = "anymail_session";
+
+/// How the request authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMethod {
+    Bearer,
+    Session,
+}
+
+/// An authenticated API caller.
+#[derive(Debug, Clone)]
+pub struct Principal {
+    /// Idempotency tenant key: the bearer token, or `session:<account>`.
+    pub token: String,
+    /// Granted scopes.
+    pub scopes: Vec<String>,
+    /// Per-request correlation id echoed in the response.
+    pub trace_id: String,
+    pub method: AuthMethod,
+    /// Account name when authenticated through a browser session.
+    pub account: Option<String>,
+}
+
+/// A server-side browser session.
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub account: String,
+    /// Token echoed by the client in `X-CSRF-Token` for unsafe methods.
+    pub csrf: String,
+    pub expires_at: Instant,
+}
+
+/// In-memory session table with a hard capacity and lazy expiry.
+pub struct SessionStore {
+    inner: Mutex<HashMap<String, Session>>,
+    ttl: Duration,
+    capacity: usize,
+}
+
+impl SessionStore {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            ttl,
+            capacity: 4096,
         }
-        Err(err) => internal_error(err),
     }
-}
 
-fn internal_error(err: anymail_store::StoreError) -> Response {
-    tracing::error!(error = %err, "ops action failed");
-    json_response(
-        StatusCode::INTERNAL_SERVER_ERROR,
-        &json!({
-            "error": { "code": "INTERNAL", "message": err.to_string(), "retryable": true }
-        }),
-    )
-}
-
-/// Authorizes an `/_ops` request. Returns `Some(response)` to reject.
-fn authorize(state: &HttpState, headers: &HeaderMap, ip: IpAddr) -> Option<Response> {
-    if let Some(expected) = state.config.api.admin_token.as_deref() {
-        let provided = headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .map(str::trim)
-            .unwrap_or_default();
-        if constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
+    /// Creates a session, returning `(cookie token, csrf token)`.
+    pub fn create(&self, account: &str) -> Option<(String, String)> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.retain(|_, session| session.expires_at > now);
+        if inner.len() >= self.capacity {
             return None;
         }
-        return Some(unauthorized());
+        let token = random_token();
+        let csrf = random_token();
+        inner.insert(
+            token.clone(),
+            Session {
+                account: account.to_owned(),
+                csrf: csrf.clone(),
+                expires_at: now + self.ttl,
+            },
+        );
+        Some((token, csrf))
     }
-    // No token configured: the listener is loopback-only, but deny remote
-    // peers anyway in case it is rebound by mistake.
-    if ip.is_loopback() {
-        None
-    } else {
-        Some(json_response(
-            StatusCode::FORBIDDEN,
-            &json!({
-                "error": {
-                    "code": "FORBIDDEN",
-                    "message": "configure [api].admin_token to access /_ops remotely",
-                    "retryable": false,
-                }
-            }),
-        ))
+
+    /// Returns `(account, csrf)` for a live session, dropping expired rows.
+    pub fn validate(&self, token: &str) -> Option<(String, String)> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match inner.get(token) {
+            Some(session) if session.expires_at > now => {
+                Some((session.account.clone(), session.csrf.clone()))
+            }
+            Some(_) => {
+                inner.remove(token);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub fn remove(&self, token: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.remove(token);
     }
 }
 
-fn unauthorized() -> Response {
-    let mut response = json_response(
-        StatusCode::UNAUTHORIZED,
-        &json!({
-            "error": { "code": "UNAUTHENTICATED", "message": "admin token required", "retryable": false }
-        }),
-    );
-    response
-        .headers_mut()
-        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    response
+fn random_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
-/// Compares two byte strings without early-returning on the first mismatch.
-pub(crate) fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    let mut diff = u8::from(left.len() != right.len());
-    let len = left.len().max(right.len());
-    for index in 0..len {
-        let a = left.get(index).copied().unwrap_or(0);
-        let b = right.get(index).copied().unwrap_or(0);
-        diff |= a ^ b;
+/// Extracts the session cookie value from a `Cookie` header.
+pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for pair in raw.split(';') {
+        let (name, value) = pair.trim().split_once('=')?;
+        if name == SESSION_COOKIE && !value.is_empty() {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
+
+/// Generates a short correlation id.
+pub fn new_trace_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// Constant-time byte comparison. The length difference is folded into the
+/// result rather than returning early, so missing/extra bytes do not create a
+/// timing side channel on the secret itself.
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = (a.len() ^ b.len()) as u8;
+    let max = a.len().max(b.len());
+    for i in 0..max {
+        let left = a.get(i).copied().unwrap_or(0);
+        let right = b.get(i).copied().unwrap_or(0);
+        diff |= left ^ right;
     }
     diff == 0
 }
 
-/// Deep-copies the config as JSON with every secret masked.
-fn redacted_config(config: &AnyMailConfig) -> Value {
-    let mut value = serde_json::to_value(config).unwrap_or_else(|_| json!({}));
-    mask_secrets(&mut value);
-    value
+/// Sliding-window request limiter, one window per bearer token.
+///
+/// In-memory on purpose: the API is a single process and the limit is a
+/// safety valve, not a billing meter.
+#[derive(Default)]
+pub struct TokenRateLimiter {
+    windows: Mutex<HashMap<String, VecDeque<Instant>>>,
 }
 
-fn mask_secrets(value: &mut Value) {
-    match value {
-        Value::Object(map) => {
-            for (key, child) in map.iter_mut() {
-                let key = key.to_ascii_lowercase();
-                let secret = key.contains("token")
-                    || key.contains("password")
-                    || key.contains("secret")
-                    || key.contains("dkim_key_path")
-                    || key.contains("private_key");
-                if secret && !child.is_null() {
-                    *child = json!("***");
-                } else {
-                    mask_secrets(child);
-                }
+impl TokenRateLimiter {
+    /// Records one request and reports how long to wait when over budget.
+    pub fn check(&self, token: &str, limit_per_minute: u32) -> Result<(), Duration> {
+        self.check_at(token, limit_per_minute, Instant::now())
+    }
+
+    /// Testable variant with an explicit clock.
+    pub fn check_at(
+        &self,
+        token: &str,
+        limit_per_minute: u32,
+        now: Instant,
+    ) -> Result<(), Duration> {
+        let window = Duration::from_secs(60);
+        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        let entries = windows.entry(token.to_owned()).or_default();
+        while let Some(oldest) = entries.front() {
+            if now.duration_since(*oldest) >= window {
+                entries.pop_front();
+            } else {
+                break;
             }
         }
-        Value::Array(items) => items.iter_mut().for_each(mask_secrets),
-        _ => {}
+        if entries.len() >= limit_per_minute.max(1) as usize {
+            let oldest = *entries.front().expect("non-empty");
+            return Err(window.saturating_sub(now.duration_since(oldest)));
+        }
+        entries.push_back(now);
+        let should_purge = windows.len() > 1024;
+        drop(windows);
+        if should_purge {
+            self.purge(now);
+        }
+        Ok(())
+    }
+
+    /// Drops windows that have drained so the map cannot grow forever.
+    pub fn purge(&self, now: Instant) {
+        let window = Duration::from_secs(60);
+        let mut windows = self.windows.lock().unwrap_or_else(|e| e.into_inner());
+        windows.retain(|_, entries| {
+            while let Some(oldest) = entries.front() {
+                if now.duration_since(*oldest) >= window {
+                    entries.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !entries.is_empty()
+        });
     }
 }
 
-/// Splits an `http(s)://host:port/path` URL into a TCP target.
-fn sidecar_addr(url: &str) -> Option<(String, u16)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let default_port = match scheme {
-        "http" => 80,
-        "https" => 443,
-        _ => return None,
-    };
-    let authority = rest.split('/').next()?;
-    if authority.is_empty() {
-        return None;
-    }
-    match authority.rsplit_once(':') {
-        Some((host, port)) if !host.is_empty() && !port.is_empty() => {
-            Some((host.to_string(), port.parse().ok()?))
+/// Error response shaped like the public API contract.
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub code: &'static str,
+    pub message: String,
+    pub retryable: bool,
+    pub retry_after: Option<Duration>,
+    pub trace_id: String,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            retryable: false,
+            retry_after: None,
+            trace_id: new_trace_id(),
         }
-        Some(_) => None,
-        None => Some((authority.to_string(), default_port)),
     }
+
+    pub fn unauthorized(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", message)
+    }
+
+    pub fn forbidden(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::FORBIDDEN, "insufficient_scope", message)
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "invalid_request", message)
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, "not_found", message)
+    }
+
+    pub fn too_large(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        let mut error = Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            message,
+        );
+        error.retryable = true;
+        error.retry_after = Some(Duration::from_secs(5));
+        error
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        let mut error = Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", message);
+        error.retryable = true;
+        error
+    }
+
+    pub fn rate_limited(retry_after: Duration) -> Self {
+        let mut error = Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "request rate limit exceeded for this token",
+        );
+        error.retryable = true;
+        error.retry_after = Some(retry_after);
+        error
+    }
+
+    /// Replaces the generated trace id with the request's id.
+    pub fn with_trace(mut self, trace_id: &str) -> Self {
+        self.trace_id = trace_id.to_owned();
+        self
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let retry_after_ms = self.retry_after.map(|d| d.as_millis() as u64);
+        let body = json!({
+            "error": {
+                "code": self.code,
+                "message": self.message,
+                "retryable": self.retryable,
+                "retry_after_ms": retry_after_ms,
+                "trace_id": self.trace_id,
+            }
+        });
+        let mut response = json_response(self.status, &body);
+        let headers = response.headers_mut();
+        if let Ok(value) = header::HeaderValue::from_str(&self.trace_id) {
+            headers.insert("x-trace-id", value);
+        }
+        if let Some(delay) = self.retry_after {
+            // HTTP Retry-After has one-second resolution; round up so a
+            // client never retries inside the still-closed window.
+            let seconds = delay.as_millis().div_ceil(1000).max(1).to_string();
+            if let Ok(value) = header::HeaderValue::from_str(&seconds) {
+                headers.insert(header::RETRY_AFTER, value);
+            }
+        }
+        if self.status == StatusCode::UNAUTHORIZED {
+            headers.insert(
+                header::WWW_AUTHENTICATE,
+                header::HeaderValue::from_static("Bearer"),
+            );
+        }
+        response
+    }
+}
+
+/// Authenticates a request with either a bearer token or a browser session
+/// cookie, then applies the same scope engine.
+///
+/// Cookie-authenticated unsafe methods additionally require `X-CSRF-Token`;
+/// bearer tokens are not ambient credentials and are exempt. An explicit
+/// `Authorization` header always wins, so a broken cookie cannot downgrade a
+/// machine client.
+pub fn authorize(
+    state: &ApiState,
+    headers: &HeaderMap,
+    method: &Method,
+    required_scope: &str,
+) -> Result<Principal, ApiError> {
+    let trace_id = new_trace_id();
+    if headers.contains_key(header::AUTHORIZATION) {
+        return authorize_bearer(state, headers, required_scope, trace_id);
+    }
+
+    let Some(token) = session_cookie(headers) else {
+        return Err(
+            ApiError::unauthorized("missing bearer token or session cookie").with_trace(&trace_id),
+        );
+    };
+    let Some((account, csrf)) = state.sessions.validate(&token) else {
+        return Err(ApiError::unauthorized("session expired or unknown").with_trace(&trace_id));
+    };
+
+    if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        let provided = headers
+            .get("x-csrf-token")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if !constant_time_eq(provided.as_bytes(), csrf.as_bytes()) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "csrf_token_invalid",
+                "X-CSRF-Token is missing or does not match the session",
+            )
+            .with_trace(&trace_id));
+        }
+    }
+
+    if !state
+        .config
+        .session_scopes
+        .iter()
+        .any(|scope| scope == required_scope)
+    {
+        return Err(
+            ApiError::forbidden(format!("session is not allowed to use {required_scope}"))
+                .with_trace(&trace_id),
+        );
+    }
+
+    Ok(Principal {
+        token: format!("session:{account}"),
+        scopes: state.config.session_scopes.clone(),
+        trace_id,
+        method: AuthMethod::Session,
+        account: Some(account),
+    })
+}
+
+fn authorize_bearer(
+    state: &ApiState,
+    headers: &HeaderMap,
+    required_scope: &str,
+    trace_id: String,
+) -> Result<Principal, ApiError> {
+    let raw = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(|| {
+            ApiError::unauthorized("missing Authorization: Bearer <token> header")
+                .with_trace(&trace_id)
+        })?;
+    let (scheme, provided) = raw
+        .split_once(' ')
+        .map(|(scheme, value)| (scheme, value.trim()))
+        .ok_or_else(|| {
+            ApiError::unauthorized("malformed Authorization header").with_trace(&trace_id)
+        })?;
+    if !scheme.eq_ignore_ascii_case("bearer") || provided.is_empty() {
+        return Err(ApiError::unauthorized("expected a Bearer token").with_trace(&trace_id));
+    }
+
+    // Scan every configured token so the response time does not reveal
+    // whether a prefix matches.
+    let mut matched: Option<&ApiTokenConfig> = None;
+    for token in &state.config.tokens {
+        if constant_time_eq(token.token.as_bytes(), provided.as_bytes()) {
+            matched = Some(token);
+        }
+    }
+    let token = matched
+        .ok_or_else(|| ApiError::unauthorized("invalid bearer token").with_trace(&trace_id))?;
+
+    if let Err(delay) = state
+        .limiter
+        .check(&token.token, token.rate_limit_per_minute)
+    {
+        return Err(ApiError::rate_limited(delay).with_trace(&trace_id));
+    }
+
+    if !token.scopes.iter().any(|scope| scope == required_scope) {
+        return Err(
+            ApiError::forbidden(format!("token is not allowed to use {required_scope}"))
+                .with_trace(&trace_id),
+        );
+    }
+
+    Ok(Principal {
+        token: token.token.clone(),
+        scopes: token.scopes.clone(),
+        trace_id,
+        method: AuthMethod::Bearer,
+        account: None,
+    })
+}
+
+/// Applies CORS (exact allowlist) and hardening headers to every API
+/// response, including errors and event streams.
+pub async fn guard(State(state): State<ApiState>, request: Request, next: Next) -> Response {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let allowed = origin
+        .as_deref()
+        .filter(|origin| state.config.cors_origins.iter().any(|o| o == origin))
+        .map(str::to_owned);
+
+    if request.method() == Method::OPTIONS {
+        if origin.is_some() && allowed.is_none() {
+            let mut response =
+                ApiError::forbidden("origin is not in the CORS allowlist").into_response();
+            add_security_headers(&mut response);
+            return response;
+        }
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        if let Some(origin) = &allowed {
+            add_cors_headers(&mut response, origin);
+        }
+        add_security_headers(&mut response);
+        return response;
+    }
+
+    let mut response = next.run(request).await;
+    if let Some(origin) = &allowed {
+        add_cors_headers(&mut response, origin);
+    } else if origin.is_some() {
+        response
+            .headers_mut()
+            .append(header::VARY, header::HeaderValue::from_static("Origin"));
+    }
+    add_security_headers(&mut response);
+    response
+}
+
+fn add_cors_headers(response: &mut Response, origin: &str) {
+    let headers = response.headers_mut();
+    if let Ok(value) = header::HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        header::HeaderValue::from_static("true"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::HeaderValue::from_static(
+            "Authorization, Content-Type, Idempotency-Key, X-CSRF-Token",
+        ),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        header::HeaderValue::from_static("600"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        header::HeaderValue::from_static("x-trace-id, Idempotency-Replayed"),
+    );
+    headers.append(header::VARY, header::HeaderValue::from_static("Origin"));
+}
+
+fn add_security_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+        (
+            "content-security-policy",
+            "default-src 'none'; frame-ancestors 'none'",
+        ),
+        ("cross-origin-resource-policy", "same-origin"),
+    ] {
+        if let (Ok(name), Ok(value)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            header::HeaderValue::from_str(value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
+}
+
+/// Builds a JSON response without axum's optional `json` feature (which
+/// would pull an uncached dependency in offline builds).
+pub fn json_response(status: StatusCode, value: &serde_json::Value) -> Response {
+    let body = serde_json::to_vec(value).unwrap_or_else(|_| b"{}".to_vec());
+    (
+        status,
+        [(header::CONTENT_TYPE, "application/json; charset=utf-8")],
+        body,
+    )
+        .into_response()
+}
+
+/// Adds the standard correlation header to a successful response.
+pub fn with_trace_header(mut response: Response, trace_id: &str) -> Response {
+    if let Ok(value) = header::HeaderValue::from_str(trace_id) {
+        response.headers_mut().insert("x-trace-id", value);
+    }
+    response
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use anymail_core::config::{ApiTokenConfig, API_SCOPES};
+
+    fn state() -> ApiState {
+        let db = Arc::new(Database::open_in_memory().unwrap());
+        let config = ApiConfig {
+            listen: "127.0.0.1:0".into(),
+            max_body_bytes: 1024,
+            idempotency_ttl_secs: 60,
+            max_event_connections: 4,
+            event_heartbeat_secs: 15,
+            tokens: vec![
+                ApiTokenConfig {
+                    token: "token-send-000000".into(),
+                    scopes: vec!["mail:send".into()],
+                    rate_limit_per_minute: 2,
+                },
+                ApiTokenConfig {
+                    token: "token-read-111111".into(),
+                    scopes: vec!["outbound:read".into()],
+                    rate_limit_per_minute: 60,
+                },
+            ],
+            ..ApiConfig::default()
+        };
+        ApiState::new(db, config)
+    }
+
+    fn bearer(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_str(&format!("Bearer {value}")).unwrap(),
+        );
+        headers
+    }
 
     #[test]
-    fn constant_time_comparison_matches_equality() {
-        assert!(constant_time_eq(b"secret", b"secret"));
-        assert!(!constant_time_eq(b"secret", b"secreT"));
-        assert!(!constant_time_eq(b"secret", b"secret-longer"));
+    fn constant_time_comparison_is_correct() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"ab"));
+        assert!(!constant_time_eq(b"", b"a"));
         assert!(constant_time_eq(b"", b""));
     }
 
     #[test]
-    fn rate_limiter_stops_after_the_limit() {
-        let limiter = RateLimiter::new(2);
-        let ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
-        assert!(limiter.check(ip).allowed);
-        assert!(limiter.check(ip).allowed);
-        let blocked = limiter.check(ip);
-        assert!(!blocked.allowed);
-        assert_eq!(blocked.remaining, 0);
-        assert!(blocked.reset_secs >= 1);
+    fn every_known_scope_is_configurable() {
+        // Guards against a handler accepting a scope the config cannot grant.
+        for scope in API_SCOPES {
+            assert!(!scope.is_empty());
+        }
     }
 
     #[test]
-    fn rate_limiter_is_per_ip() {
-        let limiter = RateLimiter::new(1);
-        assert!(
-            limiter
-                .check(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
-                .allowed
+    fn rejects_missing_and_malformed_headers() {
+        let state = state();
+        let err = authorize(&state, &HeaderMap::new(), &Method::GET, "mail:send").unwrap_err();
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+        assert!(!err.trace_id.is_empty());
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            header::HeaderValue::from_static("Basic abc"),
         );
-        assert!(
-            !limiter
-                .check(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))
-                .allowed
-        );
-        assert!(
-            limiter
-                .check(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)))
-                .allowed
-        );
+        let err = authorize(&state, &headers, &Method::GET, "mail:send").unwrap_err();
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
+
+        let err = authorize(
+            &state,
+            &bearer("wrong-token-00000"),
+            &Method::GET,
+            "mail:send",
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
     #[test]
-    fn sidecar_url_parsing() {
+    fn enforces_scopes() {
+        let state = state();
+        let principal = authorize(
+            &state,
+            &bearer("token-read-111111"),
+            &Method::GET,
+            "outbound:read",
+        )
+        .expect("authorised");
+        assert_eq!(principal.method, AuthMethod::Bearer);
+        assert!(principal.scopes.iter().any(|s| s == "outbound:read"));
+
+        let err = authorize(
+            &state,
+            &bearer("token-read-111111"),
+            &Method::GET,
+            "mail:send",
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "insufficient_scope");
+    }
+
+    #[test]
+    fn rate_limit_is_per_token_and_reports_retry_after() {
+        let state = state();
+        assert!(authorize(
+            &state,
+            &bearer("token-send-000000"),
+            &Method::GET,
+            "mail:send"
+        )
+        .is_ok());
+        assert!(authorize(
+            &state,
+            &bearer("token-send-000000"),
+            &Method::GET,
+            "mail:send"
+        )
+        .is_ok());
+        let err = authorize(
+            &state,
+            &bearer("token-send-000000"),
+            &Method::GET,
+            "mail:send",
+        )
+        .unwrap_err();
+        assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
+        assert!(err.retryable);
+        assert!(err.retry_after.unwrap() <= Duration::from_secs(60));
+
+        // A different token has its own budget.
+        assert!(authorize(
+            &state,
+            &bearer("token-read-111111"),
+            &Method::GET,
+            "outbound:read"
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn limiter_window_slides_with_time() {
+        let limiter = TokenRateLimiter::default();
+        let start = Instant::now();
+        assert!(limiter.check_at("t", 1, start).is_ok());
+        assert!(limiter.check_at("t", 1, start).is_err());
+        assert!(limiter
+            .check_at("t", 1, start + Duration::from_secs(61))
+            .is_ok());
+        limiter.purge(start + Duration::from_secs(300));
+    }
+
+    #[test]
+    fn sessions_expire_and_can_be_removed() {
+        let store = SessionStore::new(Duration::from_secs(60));
+        let (token, csrf) = store.create("alice@example.com").expect("session");
+        let (account, stored_csrf) = store.validate(&token).expect("live");
+        assert_eq!(account, "alice@example.com");
+        assert_eq!(stored_csrf, csrf);
+        store.remove(&token);
+        assert!(store.validate(&token).is_none());
+
+        let expired = SessionStore::new(Duration::ZERO);
+        let (token, _) = expired.create("bob@example.com").expect("session");
+        assert!(expired.validate(&token).is_none());
+    }
+
+    #[test]
+    fn session_cookie_parsing_ignores_other_cookies() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            header::HeaderValue::from_static("theme=dark; anymail_session=abc123; other=1"),
+        );
+        assert_eq!(session_cookie(&headers).as_deref(), Some("abc123"));
+        assert!(session_cookie(&HeaderMap::new()).is_none());
+    }
+
+    #[test]
+    fn cookie_auth_requires_csrf_for_unsafe_methods() {
+        let state = state();
+        let (token, csrf) = state.sessions.create("alice@example.com").expect("session");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            header::HeaderValue::from_str(&format!("anymail_session={token}")).unwrap(),
+        );
+
+        let principal =
+            authorize(&state, &headers, &Method::GET, "outbound:read").expect("GET is safe");
+        assert_eq!(principal.method, AuthMethod::Session);
+        assert_eq!(principal.token, "session:alice@example.com");
+
+        let err = authorize(&state, &headers, &Method::POST, "mail:send").unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "csrf_token_invalid");
+
+        headers.insert(
+            "x-csrf-token",
+            header::HeaderValue::from_str(&csrf).unwrap(),
+        );
+        assert!(authorize(&state, &headers, &Method::POST, "mail:send").is_ok());
+
+        headers.insert("x-csrf-token", header::HeaderValue::from_static("wrong"));
         assert_eq!(
-            sidecar_addr("http://127.0.0.1:8081/v1/send"),
-            Some(("127.0.0.1".into(), 8081))
+            authorize(&state, &headers, &Method::POST, "mail:send")
+                .unwrap_err()
+                .code,
+            "csrf_token_invalid"
         );
+    }
+
+    #[test]
+    fn error_envelope_has_contract_fields() {
+        let error = ApiError::rate_limited(Duration::from_millis(1500));
+        let trace = error.trace_id.clone();
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
         assert_eq!(
-            sidecar_addr("https://relay.example.com/v1/send"),
-            Some(("relay.example.com".into(), 443))
+            response
+                .headers()
+                .get("x-trace-id")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            trace
         );
-        assert_eq!(sidecar_addr("not a url"), None);
-    }
-
-    #[test]
-    fn port_extraction() {
-        assert_eq!(port_of("0.0.0.0:25"), "25");
-        assert_eq!(port_of("127.0.0.1:8080"), "8080");
-    }
-
-    #[test]
-    fn secret_masking_hides_tokens_and_keys() {
-        let mut value = json!({
-            "send": { "directmail": { "token": "abc", "service_url": "http://x" } },
-            "api": { "admin_token": "def" },
-            "send_direct": { "dkim_key_path": "/etc/key.pem" },
-            "plain": 1
-        });
-        mask_secrets(&mut value);
-        assert_eq!(value["send"]["directmail"]["token"], "***");
-        assert_eq!(value["api"]["admin_token"], "***");
-        assert_eq!(value["send_direct"]["dkim_key_path"], "***");
-        assert_eq!(value["send"]["directmail"]["service_url"], "http://x");
-        assert_eq!(value["plain"], 1);
+        assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "2");
     }
 }

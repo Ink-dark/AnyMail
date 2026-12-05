@@ -17,7 +17,10 @@ pub use attachments::{
     extract_attachments, offload_attachments, AttachmentStore, LocalAttachmentStore,
     OssAttachmentStore, ParsedAttachment,
 };
-pub use db::{Database, GreylistDecision, MailboxStatus, ReceivedMessage, StoredMessage};
+pub use db::{
+    Database, GreylistDecision, IdempotencyRecord, MailboxStatus, OutboundBatchStatus,
+    OutboundRecipientStatus, ReceivedMessage, StoreSummary, StoredMessage, SCHEMA_VERSION,
+};
 pub use maildir::MaildirWriter;
 
 use std::path::{Path, PathBuf};

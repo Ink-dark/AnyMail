@@ -1,105 +1,122 @@
-//! Per-IP concurrent connection limiting shared by the protocol listeners.
+//! Per-peer concurrency limiting for inbound protocol listeners.
 //!
-//! A listener admits a connection only while the peer has fewer than `limit`
-//! sessions open. `limit == 0` disables the cap. The returned [`IpSlot`]
-//! decrements the counter when the session task drops it, including panics.
+//! A global semaphore protects the process from resource exhaustion, but one
+//! peer opening thousands of connections can still starve every other client.
+//! [`IpConcurrency`] adds a per-IP cap on top; a [`IpSlot`] releases its slot
+//! on drop so panics and early returns cannot leak capacity.
 
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Counts connections rejected by a listener. Cheap to clone and read from
-/// metrics.
-#[derive(Clone, Default)]
-pub struct RejectionCounter(Arc<AtomicU64>);
-
-impl RejectionCounter {
-    pub fn inc(&self) {
-        self.0.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn get(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
-    }
+struct State {
+    active: HashMap<IpAddr, usize>,
 }
 
-/// Per-IP concurrency table.
+/// Tracks active connections per peer IP.
+#[derive(Clone)]
 pub struct IpConcurrency {
+    inner: Arc<IpConcurrencyInner>,
+}
+
+struct IpConcurrencyInner {
     limit: usize,
-    active: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    state: Mutex<State>,
 }
 
 impl IpConcurrency {
-    /// Creates a limiter; `limit == 0` means unlimited.
-    pub fn new(limit: usize) -> Arc<Self> {
-        Arc::new(Self {
-            limit,
-            active: Arc::new(Mutex::new(HashMap::new())),
-        })
+    /// Creates a limiter allowing at most `limit` concurrent connections per
+    /// IP. A limit of `0` disables the per-IP check.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            inner: Arc::new(IpConcurrencyInner {
+                limit,
+                state: Mutex::new(State {
+                    active: HashMap::new(),
+                }),
+            }),
+        }
     }
 
-    /// Reserves a slot for `ip`, or returns `None` when the peer is at the
-    /// limit. The caller must hold the returned slot for the session.
-    pub fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpSlot> {
-        if self.limit == 0 {
-            return Some(IpSlot { active: None, ip });
+    /// Claims a slot for `ip`, or returns `None` when the peer is at its cap.
+    pub fn try_acquire(&self, ip: IpAddr) -> Option<IpSlot> {
+        if self.inner.limit == 0 {
+            return Some(IpSlot { inner: None, ip });
         }
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-        let count = active.entry(ip).or_insert(0);
-        if *count >= self.limit {
+        let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        let active = state.active.entry(ip).or_insert(0);
+        if *active >= self.inner.limit {
             return None;
         }
-        *count += 1;
+        *active += 1;
         Some(IpSlot {
-            active: Some(Arc::clone(&self.active)),
+            inner: Some(Arc::clone(&self.inner)),
             ip,
         })
     }
 
-    /// Number of tracked IPs (tests / diagnostics).
+    /// Number of peers with at least one active connection (tests/diagnostics).
     pub fn tracked_ips(&self) -> usize {
-        self.active.lock().unwrap_or_else(|e| e.into_inner()).len()
+        let state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active.len()
     }
 }
 
-/// RAII reservation. Dropping it releases both the per-IP count and, when it
-/// reaches zero, the map entry.
+/// A claimed per-IP slot, released on drop.
 pub struct IpSlot {
-    active: Option<Arc<Mutex<HashMap<IpAddr, usize>>>>,
+    inner: Option<Arc<IpConcurrencyInner>>,
     ip: IpAddr,
 }
 
 impl Drop for IpSlot {
     fn drop(&mut self) {
-        let Some(active) = &self.active else {
-            return;
-        };
-        let mut active = active.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(count) = active.get_mut(&self.ip) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
-                active.remove(&self.ip);
+        if let Some(inner) = &self.inner {
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(active) = state.active.get_mut(&self.ip) {
+                *active = active.saturating_sub(1);
+                if *active == 0 {
+                    state.active.remove(&self.ip);
+                }
             }
         }
+    }
+}
+
+/// Monotonic count of rejected connections, shared with the metrics layer.
+#[derive(Clone, Default)]
+pub struct RejectionCounter {
+    count: Arc<AtomicU64>,
+}
+
+impl RejectionCounter {
+    /// Records one rejection.
+    pub fn record(&self) {
+        self.count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Total rejections so far.
+    pub fn get(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
+    use std::net::{IpAddr, Ipv4Addr};
 
     fn ip(last: u8) -> IpAddr {
-        IpAddr::V4(Ipv4Addr::new(10, 0, 0, last))
+        IpAddr::V4(Ipv4Addr::new(203, 0, 113, last))
     }
 
     #[test]
     fn enforces_the_per_ip_limit_and_releases_on_drop() {
         let limiter = IpConcurrency::new(2);
-        let first = limiter.try_acquire(ip(1)).expect("first");
-        let second = limiter.try_acquire(ip(1)).expect("second");
+        let first = limiter.try_acquire(ip(1)).expect("first slot");
+        let second = limiter.try_acquire(ip(1)).expect("second slot");
         assert!(limiter.try_acquire(ip(1)).is_none());
+
         // Another peer is unaffected.
         let other = limiter.try_acquire(ip(2)).expect("other peer");
 
@@ -107,26 +124,26 @@ mod tests {
         let _third = limiter.try_acquire(ip(1)).expect("released slot");
         assert!(limiter.try_acquire(ip(1)).is_none());
         drop(second);
-        assert_eq!(limiter.tracked_ips(), 2); // ip 1 and ip 2 still active
+        assert_eq!(limiter.tracked_ips(), 2);
         drop(other);
         assert_eq!(limiter.tracked_ips(), 1);
     }
 
     #[test]
-    fn zero_limit_disables_the_cap() {
+    fn zero_limit_disables_the_check() {
         let limiter = IpConcurrency::new(0);
         for _ in 0..1000 {
-            assert!(limiter.try_acquire(ip(3)).is_some());
+            assert!(limiter.try_acquire(ip(9)).is_some());
         }
         assert_eq!(limiter.tracked_ips(), 0);
     }
 
     #[test]
-    fn rejection_counter_is_shared() {
+    fn rejections_are_counted_across_clones() {
         let counter = RejectionCounter::default();
         let clone = counter.clone();
-        assert_eq!(clone.get(), 0);
-        counter.inc();
-        assert_eq!(clone.get(), 1);
+        counter.record();
+        clone.record();
+        assert_eq!(counter.get(), 2);
     }
 }
