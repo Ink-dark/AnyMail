@@ -6,6 +6,7 @@
 
 pub mod backoff;
 pub mod config;
+pub mod netlimit;
 pub mod queue;
 pub mod sender;
 pub mod throttle;
@@ -15,6 +16,7 @@ pub use config::{
     MetricsConfig, QueueConfig, SecurityConfig, SendBackend, SendConfig, ServerConfig,
     ServiceTokenConfig, SmtpConfig, StoreConfig, SubmissionConfig, KNOWN_SCOPES,
 };
+pub use netlimit::{IpConcurrency, IpSlot, RejectionCounter};
 pub use queue::{
     OutboundQueue, QueueError, QueueItem, QueuePayload, QueueStats, QueueStatus, QueueWorker,
 };

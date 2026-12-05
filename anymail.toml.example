@@ -39,6 +39,9 @@ local_domains = ["yourdomain.com"]
 max_message_size = 26214400
 greylist = true
 greylist_window_secs = 300
+# 全局并发连接上限与每 IP 并发上限（0 表示不限制每 IP）
+max_connections = 256
+max_connections_per_ip = 20
 
 [submission]
 # 认证用户提交邮件的端口（RFC 6409）；复用 [smtp] 的 TLS 证书
@@ -47,6 +50,8 @@ max_message_size = 26214400
 # 生产环境保持 false：未加密连接拒绝 AUTH。
 # 未配置 TLS 且此处（或 [imap].allow_plaintext_auth）为 false 时，serve 会拒绝启动。
 allow_plaintext_auth = false
+max_connections = 256
+max_connections_per_ip = 20
 
 [imap]
 # IMAP4rev1（STARTTLS）；同样复用 [smtp] 的 TLS 证书
@@ -55,6 +60,8 @@ listen = "0.0.0.0:143"
 # imaps_listen = "0.0.0.0:993"
 max_append_size = 26214400
 allow_plaintext_auth = false
+max_connections = 256
+max_connections_per_ip = 20
 
 [store]
 maildir = "/var/mail/anymail"

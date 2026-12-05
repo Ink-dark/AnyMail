@@ -6,6 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anymail_core::{IpConcurrency, RejectionCounter};
+use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -65,6 +67,8 @@ pub struct SmtpServer {
     ctx: Arc<SessionContext>,
     tls: Option<TlsAcceptor>,
     max_connections: usize,
+    per_ip: Arc<IpConcurrency>,
+    rejections: RejectionCounter,
 }
 
 impl SmtpServer {
@@ -80,7 +84,22 @@ impl SmtpServer {
             ctx,
             tls,
             max_connections: 256,
+            per_ip: IpConcurrency::new(20),
+            rejections: RejectionCounter::default(),
         })
+    }
+
+    /// Applies the `[smtp]` concurrency limits.
+    pub fn with_connection_limits(mut self, max_connections: usize, per_ip: usize) -> Self {
+        self.max_connections = max_connections.max(1);
+        self.per_ip = IpConcurrency::new(per_ip);
+        self
+    }
+
+    /// Shares a process-wide rejection counter with the metrics layer.
+    pub fn with_rejections(mut self, rejections: RejectionCounter) -> Self {
+        self.rejections = rejections;
+        self
     }
 
     /// Local address actually bound (useful when binding to port 0).
@@ -111,10 +130,21 @@ impl SmtpServer {
                             continue;
                         }
                     };
+                    let Some(slot) = self.per_ip.try_acquire(peer.ip()) else {
+                        self.rejections.inc();
+                        tracing::warn!(peer = %peer, "rejecting SMTP connection: per-IP limit");
+                        let mut stream = stream;
+                        let _ = stream
+                            .write_all(b"421 4.7.0 Too many concurrent connections\r\n")
+                            .await;
+                        let _ = stream.shutdown().await;
+                        continue;
+                    };
                     let ctx = Arc::clone(&self.ctx);
                     let tls = self.tls.clone();
                     let permits = Arc::clone(&permits);
                     sessions.spawn(async move {
+                        let _slot = slot;
                         let Ok(_permit) = permits.acquire_owned().await else {
                             return;
                         };

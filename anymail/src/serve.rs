@@ -136,7 +136,12 @@ pub async fn run(config_path: &Path) -> Result<()> {
 
     let smtp = SmtpServer::bind(&config.server.listen, session_ctx, tls.clone())
         .await
-        .with_context(|| format!("binding SMTP listener on {}", config.server.listen))?;
+        .with_context(|| format!("binding SMTP listener on {}", config.server.listen))?
+        .with_connection_limits(
+            config.smtp.max_connections,
+            config.smtp.max_connections_per_ip,
+        )
+        .with_rejections(metrics.rejection_counter());
     tracing::info!(addr = %smtp.local_addr()?, "SMTP receiver listening");
 
     let submission = SubmissionServer::bind(&config.submission.listen, submission_ctx, tls.clone())
@@ -146,19 +151,34 @@ pub async fn run(config_path: &Path) -> Result<()> {
                 "binding submission listener on {}",
                 config.submission.listen
             )
-        })?;
+        })?
+        .with_connection_limits(
+            config.submission.max_connections,
+            config.submission.max_connections_per_ip,
+        )
+        .with_rejections(metrics.rejection_counter());
     tracing::info!(addr = %submission.local_addr()?, "submission listener listening");
 
     let imap = ImapServer::bind(&config.imap.listen, Arc::clone(&imap_ctx), tls.clone())
         .await
-        .with_context(|| format!("binding IMAP listener on {}", config.imap.listen))?;
+        .with_context(|| format!("binding IMAP listener on {}", config.imap.listen))?
+        .with_connection_limits(
+            config.imap.max_connections,
+            config.imap.max_connections_per_ip,
+        )
+        .with_rejections(metrics.rejection_counter());
     tracing::info!(addr = %imap.local_addr()?, "IMAP listener listening");
 
     let imaps = match (&config.imap.imaps_listen, &tls) {
         (Some(addr), Some(acceptor)) => {
             let server = ImapServer::bind_implicit(addr, Arc::clone(&imap_ctx), acceptor.clone())
                 .await
-                .with_context(|| format!("binding IMAPS listener on {addr}"))?;
+                .with_context(|| format!("binding IMAPS listener on {addr}"))?
+                .with_connection_limits(
+                    config.imap.max_connections,
+                    config.imap.max_connections_per_ip,
+                )
+                .with_rejections(metrics.rejection_counter());
             tracing::info!(addr = %server.local_addr()?, "IMAPS listener listening");
             Some(server)
         }

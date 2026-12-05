@@ -218,6 +218,37 @@ async fn stop_server(tx: oneshot::Sender<()>, task: tokio::task::JoinHandle<()>)
     let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
 }
 
+#[tokio::test]
+async fn per_ip_connection_limit_rejects_excess_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    let ctx = session_context(dir.path(), db, local_policy(), false);
+    let server = SmtpServer::bind("127.0.0.1:0", ctx, None)
+        .await
+        .unwrap()
+        .with_connection_limits(10, 1);
+    let addr = server.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.run(async move {
+        let _ = rx.await;
+    }));
+
+    // The first session holds the only per-IP slot.
+    let mut first = Client::new(TcpStream::connect(addr).await.unwrap());
+    first.expect("220").await;
+
+    // The second is rejected before any session state is created.
+    let mut second = Client::new(TcpStream::connect(addr).await.unwrap());
+    second.expect("421").await;
+
+    // The first session is unaffected and can still complete a transaction.
+    first.ehlo().await;
+    first.quit().await;
+    drop(first);
+    drop(second);
+    stop_server(tx, task).await;
+}
+
 // ---------------------------------------------------------------------------
 // Queue worker transport double
 // ---------------------------------------------------------------------------

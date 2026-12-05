@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use anymail_core::queue::{QueueCounters, QueueStats};
+use anymail_core::RejectionCounter;
 use prometheus::{Encoder, IntCounter, IntGauge, Registry, TextEncoder};
 
 /// Registry plus the instruments AnyMail exports.
@@ -15,6 +16,8 @@ pub struct Metrics {
     delivered: IntCounter,
     retried: IntCounter,
     dropped: IntCounter,
+    connection_rejections: IntGauge,
+    rejections: RejectionCounter,
     // Last observed worker counter values, used to turn the monotonic
     // atomics into counter increments.
     last_delivered: AtomicU64,
@@ -41,6 +44,10 @@ impl Metrics {
             "anymail_delivery_failures_total",
             "Messages dropped after a permanent failure",
         )?;
+        let connection_rejections = IntGauge::new(
+            "anymail_connection_rejections",
+            "Inbound connections rejected by per-IP concurrency limits",
+        )?;
 
         for collector in [
             Box::new(queue_pending.clone()) as Box<dyn prometheus::core::Collector>,
@@ -49,6 +56,7 @@ impl Metrics {
             Box::new(delivered.clone()),
             Box::new(retried.clone()),
             Box::new(dropped.clone()),
+            Box::new(connection_rejections.clone()),
         ] {
             registry.register(collector)?;
         }
@@ -61,10 +69,18 @@ impl Metrics {
             delivered,
             retried,
             dropped,
+            connection_rejections,
+            rejections: RejectionCounter::default(),
             last_delivered: AtomicU64::new(0),
             last_retried: AtomicU64::new(0),
             last_dropped: AtomicU64::new(0),
         }))
+    }
+
+    /// Handle shared with the protocol listeners so rejected connections show
+    /// up on the next scrape.
+    pub fn rejection_counter(&self) -> RejectionCounter {
+        self.rejections.clone()
     }
 
     /// Refreshes every instrument from a queue snapshot and the worker
@@ -80,6 +96,7 @@ impl Metrics {
             .inc_by(advance(&self.last_retried, &counters.retried));
         self.dropped
             .inc_by(advance(&self.last_dropped, &counters.dead));
+        self.connection_rejections.set(self.rejections.get() as i64);
     }
 
     /// Renders the registry in Prometheus text format.

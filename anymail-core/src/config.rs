@@ -197,6 +197,21 @@ impl AnyMailConfig {
                 )));
             }
         }
+        if self.smtp.max_connections == 0 {
+            return Err(ConfigError::Semantic(
+                "[smtp].max_connections must be > 0".into(),
+            ));
+        }
+        if self.submission.max_connections == 0 {
+            return Err(ConfigError::Semantic(
+                "[submission].max_connections must be > 0".into(),
+            ));
+        }
+        if self.imap.max_connections == 0 {
+            return Err(ConfigError::Semantic(
+                "[imap].max_connections must be > 0".into(),
+            ));
+        }
         if self.queue.max_attempts == 0 {
             return Err(ConfigError::Semantic(
                 "[queue].max_attempts must be > 0".into(),
@@ -386,6 +401,10 @@ pub struct SmtpConfig {
     pub greylist: bool,
     /// Greylist defer window in seconds.
     pub greylist_window_secs: u64,
+    /// Maximum concurrent inbound SMTP sessions.
+    pub max_connections: usize,
+    /// Maximum concurrent sessions per peer IP; `0` disables the cap.
+    pub max_connections_per_ip: usize,
 }
 
 impl Default for SmtpConfig {
@@ -397,6 +416,8 @@ impl Default for SmtpConfig {
             max_message_size: 25 * 1024 * 1024,
             greylist: true,
             greylist_window_secs: 300,
+            max_connections: 256,
+            max_connections_per_ip: 20,
         }
     }
 }
@@ -418,6 +439,10 @@ pub struct SubmissionConfig {
     pub max_message_size: u32,
     /// Whether AUTH is allowed before STARTTLS. Keep `false` in production.
     pub allow_plaintext_auth: bool,
+    /// Maximum concurrent submission sessions.
+    pub max_connections: usize,
+    /// Maximum concurrent sessions per peer IP; `0` disables the cap.
+    pub max_connections_per_ip: usize,
 }
 
 impl Default for SubmissionConfig {
@@ -426,6 +451,8 @@ impl Default for SubmissionConfig {
             listen: "0.0.0.0:587".into(),
             max_message_size: 25 * 1024 * 1024,
             allow_plaintext_auth: false,
+            max_connections: 256,
+            max_connections_per_ip: 20,
         }
     }
 }
@@ -442,6 +469,10 @@ pub struct ImapConfig {
     pub allow_plaintext_auth: bool,
     /// Maximum size accepted by `APPEND`.
     pub max_append_size: u32,
+    /// Maximum concurrent IMAP sessions.
+    pub max_connections: usize,
+    /// Maximum concurrent sessions per peer IP; `0` disables the cap.
+    pub max_connections_per_ip: usize,
 }
 
 impl Default for ImapConfig {
@@ -451,6 +482,8 @@ impl Default for ImapConfig {
             imaps_listen: None,
             allow_plaintext_auth: false,
             max_append_size: 25 * 1024 * 1024,
+            max_connections: 256,
+            max_connections_per_ip: 20,
         }
     }
 }
@@ -766,6 +799,13 @@ listen = "0.0.0.0:9100"
         let raw = sample().replace("local_domains = [\"yourdomain.com\"]", "local_domains = []");
         let err = AnyMailConfig::from_toml_str(&raw).expect_err("empty local domains");
         assert!(err.to_string().contains("local_domains"));
+    }
+
+    #[test]
+    fn rejects_zero_connection_limits() {
+        let raw = sample().replace("[smtp]", "[smtp]\nmax_connections = 0");
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("global cap cannot be zero");
+        assert!(err.to_string().contains("max_connections"), "{err}");
     }
 
     #[test]
