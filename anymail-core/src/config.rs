@@ -144,6 +144,23 @@ impl AnyMailConfig {
                 "[queue].backoff_base_secs must be > 0".into(),
             ));
         }
+        if self.queue.delivery_timeout_secs == 0 {
+            return Err(ConfigError::Semantic(
+                "[queue].delivery_timeout_secs must be > 0".into(),
+            ));
+        }
+        if self.queue.lease_secs <= self.queue.delivery_timeout_secs {
+            return Err(ConfigError::Semantic(format!(
+                "[queue].lease_secs ({}) must exceed delivery_timeout_secs ({}) so a slow \
+                 attempt cannot be claimed twice",
+                self.queue.lease_secs, self.queue.delivery_timeout_secs
+            )));
+        }
+        if self.queue.dead_retention_secs == 0 {
+            return Err(ConfigError::Semantic(
+                "[queue].dead_retention_secs must be > 0".into(),
+            ));
+        }
         if self.queue.backoff_max_secs < self.queue.backoff_base_secs {
             return Err(ConfigError::Semantic(
                 "[queue].backoff_max_secs must be >= backoff_base_secs".into(),
@@ -448,6 +465,15 @@ pub struct QueueConfig {
     /// Envelope sender used for delivery status notifications (bounces).
     /// When unset the service uses `MAILER-DAEMON@<helo_domain>`.
     pub bounce_from: Option<String>,
+    /// Hard timeout for one delivery attempt (DNS + connect + TLS + DATA).
+    /// Timed-out attempts are retried with backoff.
+    pub delivery_timeout_secs: u64,
+    /// How long a claimed row stays invisible to other workers. Must exceed
+    /// `delivery_timeout_secs` so a slow attempt is never delivered twice.
+    pub lease_secs: u64,
+    /// Dead rows older than this are purged so the queue does not grow
+    /// without bound. Diagnostics remain in the logs.
+    pub dead_retention_secs: u64,
 }
 
 impl Default for QueueConfig {
@@ -459,6 +485,9 @@ impl Default for QueueConfig {
             poll_interval_secs: 10,
             batch_size: 16,
             bounce_from: None,
+            delivery_timeout_secs: 120,
+            lease_secs: 600,
+            dead_retention_secs: 7 * 24 * 3600,
         }
     }
 }
@@ -592,6 +621,26 @@ listen = "0.0.0.0:9100"
         let raw = sample().replace("[smtp]", "[smtp]\nmax_connections = 0");
         let err = AnyMailConfig::from_toml_str(&raw).expect_err("zero cap must fail");
         assert!(err.to_string().contains("max_connections"), "{err}");
+    }
+
+    #[test]
+    fn rejects_lease_shorter_than_delivery_timeout() {
+        let raw = sample().replace(
+            "[queue]",
+            "[queue]\ndelivery_timeout_secs = 300\nlease_secs = 300",
+        );
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("lease must exceed timeout");
+        assert!(err.to_string().contains("lease_secs"), "{err}");
+    }
+
+    #[test]
+    fn queue_timing_defaults_are_safe() {
+        let cfg = AnyMailConfig::from_toml_str(
+            "[server]\nhelo_domain = \"mail.example.com\"\n[smtp]\nlocal_domains = [\"example.com\"]\n",
+        )
+        .expect("valid");
+        assert!(cfg.queue.lease_secs > cfg.queue.delivery_timeout_secs);
+        assert_eq!(cfg.queue.dead_retention_secs, 7 * 24 * 3600);
     }
 
     #[test]

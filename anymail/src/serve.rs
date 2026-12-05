@@ -1,12 +1,11 @@
 //! Service orchestration: SMTP receiver + delivery queue + metrics endpoint.
 
-use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use anymail_core::queue::OutboundQueue;
 use anymail_core::{build_sender, AnyMailConfig, LoginThrottle, QueueWorker};
 use anymail_imap::{ImapContext, ImapOptions, ImapServer};
 use anymail_smtp::server::{tls_acceptor, SmtpServer};
@@ -14,11 +13,22 @@ use anymail_smtp::session::{SessionConfig, SessionContext};
 use anymail_smtp::submission::{SubmissionConfig, SubmissionContext, SubmissionServer};
 use anymail_smtp::{InboundAuth, MailHandler, ReceivePolicy, SpfEvaluator};
 use anymail_store::{build_attachment_store, Database, MaildirWriter};
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
 use axum::Router;
 use tokio::sync::watch;
 
-use crate::http::{HttpState, LiveWorker, SendProbe};
 use crate::metrics::Metrics;
+
+/// Shared state for the HTTP endpoints.
+#[derive(Clone)]
+struct AppState {
+    db: Arc<Database>,
+    worker: Arc<QueueWorker<Database>>,
+    metrics: Arc<Metrics>,
+}
 
 /// Starts every long-running component and blocks until shutdown.
 pub async fn run(config_path: &Path) -> Result<()> {
@@ -191,46 +201,20 @@ pub async fn run(config_path: &Path) -> Result<()> {
 
     let (stop_tx, stop_rx) = watch::channel(false);
 
-    let config = Arc::new(config);
-    if config.api.admin_token.is_none() {
-        tracing::warn!(
-            "/_ops has no [api].admin_token configured; only loopback peers are accepted"
-        );
-    }
-    let worker_alive = Arc::new(AtomicBool::new(true));
-    let state = HttpState::new(
-        Arc::clone(&db),
-        Arc::new(LiveWorker::new(
-            Arc::clone(&worker),
-            Arc::clone(&worker_alive),
-        )),
-        Arc::clone(&metrics),
-        Arc::clone(&config),
-        SendProbe::from_config(&config),
-    );
-
-    let api_listen = config.api.listen.clone();
-    let api_task = tokio::spawn({
-        let router = crate::http::status_router(Arc::clone(&state))
-            .merge(crate::api::api_router(Arc::clone(&state)));
-        let shutdown = wait_stop(stop_rx.clone());
-        async move { serve_http(router, api_listen, shutdown, "api").await }
-    });
-    let ops_listen = config.metrics.listen.clone();
-    let ops_task = tokio::spawn({
-        let router = crate::http::ops_router(Arc::clone(&state));
-        let shutdown = wait_stop(stop_rx.clone());
-        async move { serve_http(router, ops_listen, shutdown, "ops").await }
-    });
+    let http_state = AppState {
+        db: Arc::clone(&db),
+        worker: Arc::clone(&worker),
+        metrics: Arc::clone(&metrics),
+    };
+    let http_listen = config.metrics.listen.clone();
+    let http_stop = wait_stop(stop_rx.clone());
+    let http_task =
+        tokio::spawn(async move { serve_http(http_state, http_listen, http_stop).await });
 
     let worker_stop = wait_stop(stop_rx.clone());
     let worker_task = tokio::spawn({
         let worker = Arc::clone(&worker);
-        let alive = Arc::clone(&worker_alive);
-        async move {
-            worker.run_until(worker_stop).await;
-            alive.store(false, Ordering::Relaxed);
-        }
+        async move { worker.run_until(worker_stop).await }
     });
     let smtp_task = tokio::spawn(smtp.run(wait_stop(stop_rx.clone())));
     let submission_task = tokio::spawn(submission.run(wait_stop(stop_rx.clone())));
@@ -238,11 +222,10 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let imaps_task = imaps.map(|server| tokio::spawn(server.run(wait_stop(stop_rx.clone()))));
 
     // Greylist rows are only useful for a few days; purge them periodically
-    // so the table (and every RCPT lookup) does not grow without bound. Dead
-    // queue rows are retained for diagnosis, then dropped by the same tick.
+    // so the table (and every RCPT lookup) does not grow without bound.
     let purge_db = Arc::clone(&db);
     let purge_stop = stop_rx.clone();
-    let dead_retention = config.queue.dead_retention_secs;
+    let dead_retention = Duration::from_secs(config.queue.dead_retention_secs);
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(3600));
         ticker.tick().await;
@@ -256,17 +239,12 @@ pub async fn run(config_path: &Path) -> Result<()> {
                         Ok(_) => {}
                         Err(err) => tracing::warn!(error = %err, "greylist purge failed"),
                     }
-                    if dead_retention > 0 {
-                        match purge_db
-                            .purge_dead_older_than(Duration::from_secs(dead_retention))
-                            .await
-                        {
-                            Ok(removed) if removed > 0 => {
-                                tracing::info!(removed, "purged expired dead queue rows");
-                            }
-                            Ok(_) => {}
-                            Err(err) => tracing::warn!(error = %err, "dead queue purge failed"),
+                    match purge_db.purge_dead(dead_retention) {
+                        Ok(removed) if removed > 0 => {
+                            tracing::info!(removed, "purged expired dead queue rows");
                         }
+                        Ok(_) => {}
+                        Err(err) => tracing::warn!(error = %err, "dead queue purge failed"),
                     }
                 }
                 _ = wait_stop(purge_stop.clone()) => break,
@@ -280,16 +258,22 @@ pub async fn run(config_path: &Path) -> Result<()> {
     tracing::info!("shutdown requested");
     let _ = stop_tx.send(true);
 
-    let (api_result, ops_result, worker_result, smtp_result, submission_result, imap_result) = tokio::join!(
-        api_task,
-        ops_task,
+    let (http_result, worker_result, smtp_result, submission_result, imap_result) = tokio::join!(
+        http_task,
         worker_task,
         smtp_task,
         submission_task,
         imap_task
     );
-    log_join("api", api_result);
-    log_join("ops", ops_result);
+    match http_result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::error!(task = "metrics", error = %err, "task stopped with an error")
+        }
+        Err(err) => {
+            tracing::error!(task = "metrics", error = %err, "task panicked or was cancelled")
+        }
+    }
     log_join("queue worker", worker_result);
     log_join("smtp", smtp_result);
     log_join("submission", submission_result);
@@ -320,26 +304,53 @@ async fn wait_stop(mut rx: watch::Receiver<bool>) {
     }
 }
 
-/// Serves one HTTP router until `shutdown` fires.
-async fn serve_http<S>(
-    router: Router,
-    listen: String,
-    shutdown: S,
-    name: &'static str,
-) -> Result<()>
+async fn serve_http<S>(state: AppState, listen: String, shutdown: S) -> Result<()>
 where
     S: std::future::Future<Output = ()> + Send + 'static,
 {
+    let app = Router::new()
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
+        .with_state(state);
     let listener = tokio::net::TcpListener::bind(&listen)
         .await
-        .with_context(|| format!("binding {name} endpoint on {listen}"))?;
-    tracing::info!(addr = %listen, name, "HTTP endpoint listening");
-    axum::serve(
-        listener,
-        router.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await
-    .with_context(|| format!("{name} server failed"))?;
+        .with_context(|| format!("binding metrics endpoint on {listen}"))?;
+    tracing::info!(addr = %listen, "health/metrics endpoint listening");
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown)
+        .await
+        .context("metrics server failed")?;
     Ok(())
+}
+
+async fn healthz(State(state): State<AppState>) -> Response {
+    match state.db.stats().await {
+        Ok(_) => (StatusCode::OK, "ok").into_response(),
+        Err(err) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("database unavailable: {err}"),
+        )
+            .into_response(),
+    }
+}
+
+async fn metrics(State(state): State<AppState>) -> Response {
+    if let Ok(stats) = state.db.stats().await {
+        state.metrics.refresh(stats, state.worker.counters());
+    }
+    match state.metrics.encode() {
+        Ok(body) => (
+            [(
+                header::CONTENT_TYPE,
+                "text/plain; version=0.0.4; charset=utf-8",
+            )],
+            body,
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("encoding metrics failed: {err}"),
+        )
+            .into_response(),
+    }
 }

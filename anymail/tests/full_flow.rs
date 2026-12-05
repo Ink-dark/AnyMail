@@ -279,6 +279,9 @@ fn queue_cfg() -> QueueConfig {
         poll_interval_secs: 1,
         batch_size: 8,
         bounce_from: None,
+        delivery_timeout_secs: 120,
+        lease_secs: 600,
+        dead_retention_secs: 7 * 24 * 3600,
     }
 }
 

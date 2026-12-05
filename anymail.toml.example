@@ -88,6 +88,12 @@ lease_secs = 600
 dead_retention_secs = 604800
 # 退信（DSN）信封发件人；留空则使用 MAILER-DAEMON@<helo_domain>
 # bounce_from = "MAILER-DAEMON@yourdomain.com"
+# 单次投递硬超时（DNS+连接+TLS+DATA），超时按可重试处理
+delivery_timeout_secs = 120
+# 租约必须大于投递超时，避免慢投递被第二个 worker 重复领取
+lease_secs = 600
+# dead 队列行保留期（秒），之后自动清理
+dead_retention_secs = 604800
 
 [security]
 # 登录失败限流：窗口期内失败 max_login_attempts 次后锁定 lockout_secs 秒

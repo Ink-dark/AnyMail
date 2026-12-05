@@ -1002,7 +1002,7 @@ mod tests {
         let db = Arc::clone(&h.db);
         assert_eq!(h.close().await, SubmissionOutcome::Done);
 
-        let claimed = db.claim_due(10).await.unwrap();
+        let claimed = db.claim_due(10, Duration::from_secs(300)).await.unwrap();
         assert_eq!(claimed.len(), 1);
         match &claimed[0].payload {
             QueuePayload::Raw { from, to, data } => {

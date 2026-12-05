@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anymail_send::{Mail, Receipt, SendError, SendMeta, Sender};
+use anymail_send::{Mail, Receipt, SendError, Sender};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -110,27 +110,6 @@ pub struct QueueItem {
     pub payload: QueuePayload,
     /// Attempts already made (0 on first try).
     pub attempts: u32,
-    /// Submission batch id shared by every per-recipient row.
-    pub batch_id: Option<String>,
-}
-
-impl QueueItem {
-    /// Stable `<batch_id>:<recipient>` key for the sidecar (24h dedupe).
-    ///
-    /// Falls back to the row id for payloads enqueued without a batch, so
-    /// retries never change the key either way.
-    pub fn idempotency_key(&self) -> String {
-        let recipient = self
-            .payload
-            .recipients()
-            .first()
-            .map(String::as_str)
-            .unwrap_or_default();
-        match &self.batch_id {
-            Some(batch) => format!("{batch}:{recipient}"),
-            None => format!("q{}:{recipient}", self.id),
-        }
-    }
 }
 
 /// Aggregate queue counters for `/metrics`.
@@ -161,17 +140,8 @@ pub trait OutboundQueue: Send + Sync {
     fn claim_due(
         &self,
         limit: usize,
+        lease: Duration,
     ) -> impl Future<Output = Result<Vec<QueueItem>, QueueError>> + Send;
-
-    /// Claims with an explicit invisible lease. The default ignores the lease
-    /// so simple test doubles keep compiling; real stores override it.
-    fn claim_due_with_lease(
-        &self,
-        limit: usize,
-        _lease: Duration,
-    ) -> impl Future<Output = Result<Vec<QueueItem>, QueueError>> + Send {
-        self.claim_due(limit)
-    }
 
     /// Marks a message as delivered.
     ///
@@ -183,20 +153,6 @@ pub trait OutboundQueue: Send + Sync {
         id: i64,
         receipt: &Receipt,
     ) -> impl Future<Output = Result<Option<DeadBatch>, QueueError>> + Send;
-
-    /// Like [`Self::mark_sent`] but queues the aggregated DSN in the same
-    /// transaction when this row completes a batch with dead recipients.
-    ///
-    /// The default implementation cannot be transactional (test doubles); the
-    /// SQLite store overrides it.
-    fn mark_sent_with_bounce(
-        &self,
-        id: i64,
-        receipt: &Receipt,
-        _bounce_from: Option<&str>,
-    ) -> impl Future<Output = Result<Option<DeadBatch>, QueueError>> + Send {
-        async move { self.mark_sent(id, receipt).await }
-    }
 
     /// Reschedules a message for a later attempt.
     fn mark_retry(
@@ -216,17 +172,6 @@ pub trait OutboundQueue: Send + Sync {
         id: i64,
         error: &str,
     ) -> impl Future<Output = Result<Option<DeadBatch>, QueueError>> + Send;
-
-    /// Transactional variant of [`Self::mark_dead`]; see
-    /// [`Self::mark_sent_with_bounce`].
-    fn mark_dead_with_bounce(
-        &self,
-        id: i64,
-        error: &str,
-        _bounce_from: Option<&str>,
-    ) -> impl Future<Output = Result<Option<DeadBatch>, QueueError>> + Send {
-        async move { self.mark_dead(id, error).await }
-    }
 
     /// Current queue counters.
     fn stats(&self) -> impl Future<Output = Result<QueueStats, QueueError>> + Send;
@@ -508,21 +453,17 @@ pub struct BatchOutcome {
 /// state machine can be exercised end-to-end with a controllable transport.
 pub trait MailTransport: Send + Sync {
     /// Attempts delivery once.
-    fn deliver(&self, item: &QueueItem) -> impl Future<Output = Result<Receipt, SendError>> + Send;
+    fn deliver(
+        &self,
+        payload: &QueuePayload,
+    ) -> impl Future<Output = Result<Receipt, SendError>> + Send;
 }
 
 impl MailTransport for Sender {
-    async fn deliver(&self, item: &QueueItem) -> Result<Receipt, SendError> {
-        let meta = SendMeta {
-            trace_id: item
-                .batch_id
-                .clone()
-                .or_else(|| Some(format!("queue-{}", item.id))),
-            idempotency_key: Some(item.idempotency_key()),
-        };
-        match &item.payload {
-            QueuePayload::Mail(mail) => self.send_with_meta(mail, &meta).await,
-            QueuePayload::Raw { from, to, data } => self.send_raw(from, to, data, &meta).await,
+    async fn deliver(&self, payload: &QueuePayload) -> Result<Receipt, SendError> {
+        match payload {
+            QueuePayload::Mail(mail) => self.send(mail).await,
+            QueuePayload::Raw { from, to, data } => self.send_raw(from, to, data).await,
         }
     }
 }
@@ -552,23 +493,83 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
         &self.counters
     }
 
-    /// Logs an aggregated DSN that the store queued inside the same
-    /// transaction as the terminal status update.
-    fn log_bounce(&self, queue_id: i64, dead: &DeadBatch) {
-        tracing::info!(
-            queue_id,
-            recipients = dead.recipients.len(),
-            "queued delivery status notification"
-        );
+    /// Enqueues the single aggregated DSN for a finished batch.
+    async fn queue_bounce(&self, queue_id: i64, dead: DeadBatch) {
+        let Some(bounce) = build_dsn(
+            &dead.from,
+            &dead.recipients,
+            &dead.diagnostic,
+            self.cfg.bounce_from.as_deref(),
+        ) else {
+            return;
+        };
+        match self
+            .queue
+            .enqueue_raw(&bounce.from, &bounce.to, &bounce.data)
+            .await
+        {
+            Ok(bounce_id) => tracing::info!(
+                queue_id,
+                recipients = dead.recipients.len(),
+                bounce_id,
+                "queued delivery status notification"
+            ),
+            Err(err) => tracing::error!(
+                queue_id,
+                error = %err,
+                "failed to queue bounce"
+            ),
+        }
+    }
+
+    /// Applies the retry/dead decision for one failed attempt.
+    async fn handle_failure(
+        &self,
+        id: i64,
+        attempts: u32,
+        retryable: bool,
+        diagnostic: String,
+        outcome: &mut BatchOutcome,
+    ) -> Result<(), QueueError> {
+        let attempts = attempts.max(1);
+        match failure_action(attempts, retryable, &self.cfg) {
+            FailureAction::Retry(delay) => {
+                tracing::warn!(
+                    queue_id = id,
+                    attempt = attempts,
+                    delay_secs = delay.as_secs(),
+                    error = %diagnostic,
+                    "delivery failed, will retry"
+                );
+                self.queue.mark_retry(id, delay, &diagnostic).await?;
+                self.counters.retried.fetch_add(1, Ordering::Relaxed);
+                outcome.retried += 1;
+            }
+            FailureAction::Dead => {
+                tracing::error!(
+                    queue_id = id,
+                    attempt = attempts,
+                    error = %diagnostic,
+                    "delivery failed permanently"
+                );
+                // Storage returns a batch only for the last terminal
+                // recipient, so a multi-recipient submission yields exactly
+                // one DSN.
+                if let Some(dead) = self.queue.mark_dead(id, &diagnostic).await? {
+                    self.queue_bounce(id, dead).await;
+                }
+                self.counters.dead.fetch_add(1, Ordering::Relaxed);
+                outcome.dead += 1;
+            }
+        }
+        Ok(())
     }
 
     /// Claims and processes one batch of due messages.
     pub async fn run_once(&self) -> Result<BatchOutcome, QueueError> {
         let lease = Duration::from_secs(self.cfg.lease_secs);
-        let items = self
-            .queue
-            .claim_due_with_lease(self.cfg.batch_size, lease)
-            .await?;
+        let timeout = Duration::from_secs(self.cfg.delivery_timeout_secs);
+        let items = self.queue.claim_due(self.cfg.batch_size, lease).await?;
         let mut outcome = BatchOutcome {
             claimed: items.len(),
             ..BatchOutcome::default()
@@ -577,12 +578,9 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
             .claimed
             .fetch_add(items.len() as u64, Ordering::Relaxed);
 
-        let timeout = Duration::from_secs(self.cfg.delivery_timeout_secs);
         for item in items {
             let id = item.id;
-            let attempts = item.attempts.max(1);
-            let delivery = tokio::time::timeout(timeout, self.sender.deliver(&item)).await;
-            match delivery {
+            match tokio::time::timeout(timeout, self.sender.deliver(&item.payload)).await {
                 Ok(Ok(receipt)) => {
                     tracing::info!(
                         queue_id = id,
@@ -590,98 +588,31 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
                         message_id = receipt.message_id.as_deref().unwrap_or(""),
                         "delivered"
                     );
-                    if let Some(dead) = self
-                        .queue
-                        .mark_sent_with_bounce(id, &receipt, self.cfg.bounce_from.as_deref())
-                        .await?
-                    {
-                        self.log_bounce(id, &dead);
+                    if let Some(dead) = self.queue.mark_sent(id, &receipt).await? {
+                        self.queue_bounce(id, dead).await;
                     }
                     self.counters.delivered.fetch_add(1, Ordering::Relaxed);
                     outcome.delivered += 1;
                 }
                 Ok(Err(err)) => {
-                    match failure_action(attempts, err.is_retryable(), &self.cfg) {
-                        FailureAction::Retry(delay) => {
-                            tracing::warn!(
-                                queue_id = id,
-                                attempt = attempts,
-                                delay_secs = delay.as_secs(),
-                                error = %err,
-                                "delivery failed, will retry"
-                            );
-                            self.queue.mark_retry(id, delay, &err.to_string()).await?;
-                            self.counters.retried.fetch_add(1, Ordering::Relaxed);
-                            outcome.retried += 1;
-                        }
-                        FailureAction::Dead => {
-                            tracing::error!(
-                                queue_id = id,
-                                attempt = attempts,
-                                error = %err,
-                                "delivery failed permanently"
-                            );
-                            let diagnostic = err.to_string();
-                            // Storage returns a batch only for the last
-                            // terminal recipient, so a multi-recipient
-                            // submission yields exactly one DSN.
-                            if let Some(dead) = self
-                                .queue
-                                .mark_dead_with_bounce(
-                                    id,
-                                    &diagnostic,
-                                    self.cfg.bounce_from.as_deref(),
-                                )
-                                .await?
-                            {
-                                self.log_bounce(id, &dead);
-                            }
-                            self.counters.dead.fetch_add(1, Ordering::Relaxed);
-                            outcome.dead += 1;
-                        }
-                    }
+                    self.handle_failure(
+                        id,
+                        item.attempts,
+                        err.is_retryable(),
+                        err.to_string(),
+                        &mut outcome,
+                    )
+                    .await?;
                 }
                 Err(_) => {
-                    // The attempt exceeded the configured budget. Treat it as
-                    // a retryable failure; the lease is longer than the
-                    // timeout, so no other worker can claim the row meanwhile.
-                    let message = format!(
-                        "delivery attempt timed out after {}s",
-                        self.cfg.delivery_timeout_secs
-                    );
-                    match failure_action(attempts, true, &self.cfg) {
-                        FailureAction::Retry(delay) => {
-                            tracing::warn!(
-                                queue_id = id,
-                                attempt = attempts,
-                                delay_secs = delay.as_secs(),
-                                "delivery attempt timed out, will retry"
-                            );
-                            self.queue.mark_retry(id, delay, &message).await?;
-                            self.counters.retried.fetch_add(1, Ordering::Relaxed);
-                            outcome.retried += 1;
-                        }
-                        FailureAction::Dead => {
-                            tracing::error!(
-                                queue_id = id,
-                                attempt = attempts,
-                                "delivery attempt timed out permanently"
-                            );
-                            if let Some(dead) = self
-                                .queue
-                                .mark_dead_with_bounce(
-                                    id,
-                                    &message,
-                                    self.cfg.bounce_from.as_deref(),
-                                )
-                                .await?
-                            {
-                                self.log_bounce(id, &dead);
-                            }
-                            self.counters.dead.fetch_add(1, Ordering::Relaxed);
-                            outcome.dead += 1;
-                        }
-                    }
+                    self.handle_failure(
+                        id,
+                        item.attempts,
+                        true,
+                        format!("delivery attempt timed out after {}s", timeout.as_secs()),
+                        &mut outcome,
+                    )
+                    .await?;
                 }
             }
         }
@@ -725,10 +656,35 @@ mod tests {
             poll_interval_secs: 1,
             batch_size: 4,
             bounce_from: None,
-            delivery_timeout_secs: 5,
-            lease_secs: 30,
-            dead_retention_secs: 0,
+            delivery_timeout_secs: 120,
+            lease_secs: 600,
+            dead_retention_secs: 7 * 24 * 3600,
         }
+    }
+
+    /// Transport that never finishes within the test timeout.
+    struct SlowTransport;
+
+    impl MailTransport for SlowTransport {
+        async fn deliver(&self, _payload: &QueuePayload) -> Result<Receipt, SendError> {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(Receipt::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_times_out_a_hung_delivery_and_retries() {
+        let queue = Arc::new(FakeQueue::with(vec![item(9, 1)]));
+        let mut config = cfg();
+        config.delivery_timeout_secs = 1;
+        config.lease_secs = 2;
+        let worker = QueueWorker::new(queue.clone(), Arc::new(SlowTransport), config);
+
+        let outcome = worker.run_once().await.expect("scan");
+        assert_eq!(outcome.retried, 1);
+        assert_eq!(outcome.delivered, 0);
+        assert_eq!(queue.retried.lock().unwrap().len(), 1);
+        assert!(queue.sent.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -865,7 +821,11 @@ mod tests {
             Ok(0)
         }
 
-        async fn claim_due(&self, limit: usize) -> Result<Vec<QueueItem>, QueueError> {
+        async fn claim_due(
+            &self,
+            limit: usize,
+            _lease: Duration,
+        ) -> Result<Vec<QueueItem>, QueueError> {
             let mut pending = self.pending.lock().unwrap();
             let n = limit.min(pending.len());
             Ok(pending.drain(..n).collect())
@@ -934,15 +894,17 @@ mod tests {
         }
         #[cfg(feature = "backend-directmail")]
         {
-            SendError::Dm {
-                status: Some(500),
+            SendError::Dm(aliyun_dm::DmError::Api {
+                http_status: 500,
+                code: Some("Throttling".into()),
                 message: "slow down".into(),
-            }
+                request_id: None,
+            })
         }
     }
 
     impl MailTransport for FakeTransport {
-        async fn deliver(&self, _item: &QueueItem) -> Result<Receipt, SendError> {
+        async fn deliver(&self, _payload: &QueuePayload) -> Result<Receipt, SendError> {
             match self.steps.lock().unwrap().pop_front() {
                 Some(Step::Ok) | None => Ok(Receipt::default()),
                 Some(Step::Retryable) => Err(retryable_error()),
@@ -963,7 +925,6 @@ mod tests {
                 html: None,
             }),
             attempts,
-            batch_id: None,
         }
     }
 
