@@ -59,3 +59,57 @@ jobs:
       # every build/test combination runs the workspace once per backend.
       - run: cargo build --workspace --no-default-features --features ${{ matrix.backend }}
       - run: cargo test --workspace --no-default-features --features ${{ matrix.backend }}
+
+  supply-chain:
+    name: supply chain (rust)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit,cargo-deny
+      - run: cargo audit --deny warnings
+      - run: cargo deny check advisories bans sources licenses
+
+  python:
+    name: python sidecar
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/directmail
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: services/directmail/requirements-dev.lock
+      - run: pip install -r requirements-dev.lock
+      - run: pytest -q
+      - run: pip-audit -r requirements.lock --index-url https://pypi.org/simple
+
+  sbom:
+    name: sbom
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-cyclonedx
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo cyclonedx --format json --all
+      - name: Python SBOM
+        working-directory: services/directmail
+        run: |
+          pip install -r requirements.lock
+          pip install pip-audit
+          pip-audit -r requirements.lock --index-url https://pypi.org/simple \
+            --format cyclonedx-json -o python-sbom.cdx.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: |
+            **/*.cdx.json
+            services/directmail/python-sbom.cdx.json
