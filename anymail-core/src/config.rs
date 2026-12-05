@@ -67,6 +67,21 @@ impl AnyMailConfig {
             }
         }
 
+        if matches!(self.send.backend, SendBackend::DirectMail) {
+            let url = self.send.directmail.service_url.trim();
+            if url.is_empty() {
+                return Err(ConfigError::Semantic(
+                    "[send.directmail].service_url must be set when backend = \"directmail\""
+                        .into(),
+                ));
+            }
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return Err(ConfigError::Semantic(format!(
+                    "[send.directmail].service_url must be an http(s) URL, got {url:?}"
+                )));
+            }
+        }
+
         if self.server.listen.parse::<std::net::SocketAddr>().is_err() {
             return Err(ConfigError::Semantic(format!(
                 "invalid [server].listen {:?}",
@@ -252,14 +267,16 @@ impl Default for DirectSection {
     }
 }
 
-/// `[send.directmail]` — AccessKeys are read from the environment
-/// (`ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET`),
-/// never from this file (PRD §8).
+/// `[send.directmail]` — points at the specialized Python service in
+/// `services/directmail`. DirectMail credentials live in that service's
+/// environment, never in this file (PRD §8).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DirectMailSection {
-    pub region: String,
-    pub endpoint: Option<String>,
+    /// Relay endpoint, e.g. `http://127.0.0.1:8081/send`.
+    pub service_url: String,
+    /// Optional bearer token; must match `RELAY_TOKEN` in the service.
+    pub token: Option<String>,
     pub from_alias: Option<String>,
     pub timeout_secs: u64,
 }
@@ -267,10 +284,10 @@ pub struct DirectMailSection {
 impl Default for DirectMailSection {
     fn default() -> Self {
         Self {
-            region: "cn-hangzhou".into(),
-            endpoint: None,
+            service_url: "http://127.0.0.1:8081/send".into(),
+            token: None,
             from_alias: Some("noreply".into()),
-            timeout_secs: 10,
+            timeout_secs: 30,
         }
     }
 }
@@ -486,7 +503,7 @@ dkim_selector = "default"
 dkim_key_path = "/etc/anymail/dkim.key"
 
 [send.directmail]
-region = "cn-hangzhou"
+service_url = "http://127.0.0.1:8081/send"
 from_alias = "noreply"
 
 [smtp]

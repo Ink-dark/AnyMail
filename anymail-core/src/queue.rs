@@ -821,9 +821,19 @@ mod tests {
 
     /// A transient error that the retry policy must reschedule.
     fn retryable_error() -> SendError {
-        SendError::Delivery {
-            host: "mx.test".into(),
-            message: "451 temporary failure".into(),
+        #[cfg(feature = "backend-direct")]
+        {
+            SendError::Delivery {
+                host: "mx.test".into(),
+                message: "451 temporary failure".into(),
+            }
+        }
+        #[cfg(feature = "backend-directmail")]
+        {
+            SendError::Dm {
+                status: Some(500),
+                message: "slow down".into(),
+            }
         }
     }
 

@@ -30,8 +30,8 @@ pub fn build_sender(config: &AnyMailConfig) -> Result<Sender, SendError> {
     {
         let dm = &config.send.directmail;
         Sender::from_config(anymail_send::DirectMailConfig {
-            region: dm.region.clone(),
-            endpoint: dm.endpoint.clone(),
+            service_url: dm.service_url.clone(),
+            token: dm.token.clone(),
             from_alias: dm.from_alias.clone(),
             timeout: Duration::from_secs(dm.timeout_secs.max(1)),
         })

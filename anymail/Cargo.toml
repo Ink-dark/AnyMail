@@ -8,10 +8,10 @@ repository.workspace = true
 
 # Build matrix (PRD §6):
 #   cargo build --release --no-default-features --features backend-direct
+#   cargo build --release --no-default-features --features backend-directmail
 #
-# `backend-directmail` is retained for a future native integration but is not
-# built or tested today. DirectMail delivery is handled by the separate Python
-# service in `services/directmail`.
+# `backend-directmail` relays through the specialized Python service in
+# `services/directmail`; it does not link the Aliyun C SDK.
 [features]
 default = ["backend-direct"]
 backend-direct = [

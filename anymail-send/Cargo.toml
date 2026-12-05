@@ -16,11 +16,8 @@ backend-direct = [
     "dep:uuid",
     "dep:mail-auth",
 ]
-# Retained, but deliberately not built or tested: DirectMail delivery moved to
-# `services/directmail` until the upstream C/C++ SDK supports attachments.
-# Re-add `aliyun-dm = { path = "../aliyun-dm", optional = true }` and
-# `"dep:aliyun-dm"` here to revive the native backend.
-backend-directmail = ["dep:tokio", "dep:mail-parser"]
+# DirectMail via the specialized Python service in `services/directmail`.
+backend-directmail = ["dep:tokio", "dep:reqwest", "dep:serde_json", "dep:base64"]
 
 [dependencies]
 thiserror = { workspace = true }
@@ -32,7 +29,9 @@ hickory-resolver = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 mail-auth = { workspace = true, optional = true }
-mail-parser = { version = "0.9", optional = true }
+reqwest = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true }

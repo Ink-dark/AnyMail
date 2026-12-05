@@ -5,9 +5,7 @@ listen = "0.0.0.0:25"
 helo_domain = "mail.yourdomain.com"
 
 [send]
-# 当前二进制只编译 direct 后端。
-# DirectMail 已移至独立 Python 服务（services/directmail），不再走 Rust 原生封装；
-# 原生封装保留在仓库中，待上游 C/C++ SDK 支持 Advanced 附件后再启用。
+# direct | directmail，必须与编译时的 feature 一致
 backend = "direct"
 
 [send.direct]
@@ -23,12 +21,13 @@ rate_limit_per_minute = 30
 opportunistic_tls = true
 connect_timeout_secs = 30
 
-# DirectMail 现在由 services/directmail（Python SDK）负责，以下配置不再被
-# Rust 二进制读取；保留以便未来原生集成。
-# [send.directmail]
-# region = "cn-hangzhou"
-# from_alias = "noreply"
-# AccessKey 走环境变量 ALIBABA_CLOUD_ACCESS_KEY_ID / _SECRET，不写在这里
+[send.directmail]
+# 特化的 Python 发信服务（services/directmail），支持 Advanced 附件。
+# AccessKey 放在服务端环境变量，不写在这里。
+service_url = "http://127.0.0.1:8081/send"
+# token = "change-me"   # 与服务端 RELAY_TOKEN 一致
+from_alias = "noreply"
+timeout_secs = 30
 
 [smtp]
 # 只为这些域收信；其余域一律 550（反开放中继）

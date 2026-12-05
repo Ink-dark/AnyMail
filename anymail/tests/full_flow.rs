@@ -239,9 +239,19 @@ impl RecordingTransport {
 
 /// A transient failure, expressed in the variant of the compiled backend.
 fn retryable_error() -> SendError {
-    SendError::Delivery {
-        host: "mx.remote.org".into(),
-        message: "451 temporary failure".into(),
+    #[cfg(feature = "backend-direct")]
+    {
+        SendError::Delivery {
+            host: "mx.remote.org".into(),
+            message: "451 temporary failure".into(),
+        }
+    }
+    #[cfg(feature = "backend-directmail")]
+    {
+        SendError::Dm {
+            status: Some(500),
+            message: "slow down".into(),
+        }
     }
 }
 

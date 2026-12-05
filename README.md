@@ -1,6 +1,6 @@
 # AnyMail
 
-一个自托管的邮件服务：收信（SMTP/STARTTLS/SPF/反开放中继）、认证提交（submission）与 IMAP 访问，配合直连 MX 发信共用一套存储与编排层。阿里云 DirectMail 发信由独立的 Python SDK 服务（`services/directmail`）承担，Rust 原生封装保留但不参与编译。
+一个自托管的邮件服务：收信（SMTP/STARTTLS/SPF/反开放中继）、认证提交（submission）与 IMAP 访问，配合发信（**编译期二选一**：直连 MX 或阿里云 DirectMail）共用一套存储与编排层。DirectMail 后端通过 `services/directmail` 里的特化 Python 服务调用官方 SDK，支持 Advanced 附件。
 
 - 需求文档：[docs/AnyMail_PRD.md](docs/AnyMail_PRD.md)
 
@@ -18,14 +18,15 @@
              anymail-core（配置 / 发信队列 / 退避重试）
                      │ 发信（feature 门控，仅一种后端进二进制）
          ┌───────────┴───────────┐
-  backend-direct
-  lettre 直连 MX + DKIM
+  backend-direct          backend-directmail
+  lettre 直连 MX + DKIM     HTTP → services/directmail（Python SDK）
 ```
 
 | Crate | 职责 |
 |---|---|
 | `aliyun-dm-sys` | DirectMail C 封装的裸 FFI 绑定（保留，未编译） |
 | `aliyun-dm` | DirectMail 安全封装（保留，未编译） |
+| `services/directmail` | 特化 Python 发信服务（官方 SDK + Advanced 附件） |
 | `anymail-send` | 发信后端，`feature` 门控 + `compile_error!` 互斥断言，统一 `Sender::send(&Mail)` |
 | `anymail-store` | Maildir、SQLite 元数据、附件转存（本地 / OSS） |
 | `anymail-smtp` | 收信服务端：EHLO/MAIL/RCPT/DATA、STARTTLS、SPF、灰名单、反开放中继；以及认证提交端口（RFC 6409） |
@@ -41,9 +42,12 @@
 # 直连 MX + 自签 DKIM（默认）
 cargo build --release --no-default-features --features backend-direct
 
-# 阿里云 DirectMail 代发：独立 Python 服务（官方 Python SDK，支持附件）
+# 阿里云 DirectMail 代发：先启动特化 Python 服务
 cd services/directmail && pip install -r requirements.txt
 uvicorn app:app --host 0.0.0.0 --port 8081
+
+# 再以 directmail 后端编译（HTTP 调用上述服务，不链接 C SDK）
+cargo build --release --no-default-features --features backend-directmail
 ```
 
 同时启用两个后端或一个都不启用都会在编译期报错（`anymail-send/src/lib.rs`）。
@@ -110,8 +114,8 @@ anymail --config anymail.toml accounts list
 `accounts` 表中的 Argon2 哈希，`MAIL FROM` 必须与登录地址一致（防伪造），随后
 `DATA` 的原始报文（剥除 `Bcc:` 头后保留客户端 MIME 与签名）直接进入发信队列（`enqueue_raw`）。
 直连后端会为原始报文补 `Date`/`Message-ID` 并按需追加 DKIM 签名（`d=` 默认取
-`From` 头域名，未配置 `dkim_domain` 时也能保持 DMARC 对齐）。DirectMail 由独立 Python
-服务处理，可透传附件；Rust 原生封装已停用，不再参与编译。
+`From` 头域名，未配置 `dkim_domain` 时也能保持 DMARC 对齐）。DirectMail 后端把原始报文
+POST 给 `services/directmail`，由 Python 服务解析 MIME 并带上附件调用官方 SDK。
 
 `[imap]`（默认 `:143`，可选 `imaps_listen = ":993"`）提供 IMAP4rev1 子集：
 
@@ -152,6 +156,7 @@ UID 使用 SQLite 消息 id，`UIDVALIDITY` 固定为 1；文件夹以 `<address
 
 ```bash
 cargo test --workspace
+cargo test --workspace --no-default-features --features backend-directmail
 ```
 
 覆盖点包括：SMTP 状态机（EHLO/MAIL/RCPT/DATA 顺序、点转义、超长消息、灰名单、反中继）、

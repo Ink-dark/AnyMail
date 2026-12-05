@@ -1,263 +1,178 @@
-//! DirectMail backend: relay mail through Aliyun DirectMail via the
-//! `aliyun-dm` SDK crate.
+//! DirectMail backend: relays through the specialized Python service in
+//! `services/directmail`.
 //!
-//! **Not compiled in the current build.** The official C/C++ SDK lacks
-//! advanced-attachment support, so production deployments use the standalone
-//! Python service in `services/directmail`. This module is kept for a future
-//! native integration and is only built with `--features backend-directmail`.
+//! Aliyun's C/C++ SDK still lacks advanced-attachment support, so this backend
+//! speaks HTTP to a small FastAPI service that wraps the official Python SDK.
+//! The service owns the DirectMail credentials and the MIME parsing, which
+//! means attachments survive the relay and the Rust process never handles
+//! AccessKeys.
 //!
-//! AccessKeys are read from the environment
-//! (FR-S6), never from configuration files.
+//! The former native FFI implementation is kept in `directmail_native.rs` for
+//! a future port; it is intentionally not part of the module tree.
 
-use std::env;
 use std::time::Duration;
 
-use aliyun_dm::{DmClient, DmConfig, SingleSendMailRequest};
+use base64::Engine as _;
+use serde_json::{json, Value};
 
 use crate::{Mail, Receipt, SendError};
 
 /// Configuration for the DirectMail backend (PRD §8 `[send.directmail]`).
 #[derive(Debug, Clone)]
 pub struct DirectMailConfig {
-    /// Region, e.g. `cn-hangzhou`.
-    pub region: String,
-    /// Endpoint override (defaults to `dm.<region>.aliyuncs.com`).
-    pub endpoint: Option<String>,
+    /// Endpoint of the Python relay, e.g. `http://127.0.0.1:8081/send`.
+    pub service_url: String,
+    /// Optional bearer token; must match `RELAY_TOKEN` in the service.
+    pub token: Option<String>,
     /// Sender display alias used when the mail does not carry one.
     pub from_alias: Option<String>,
-    /// Request timeout.
+    /// Per-request timeout.
     pub timeout: Duration,
 }
 
 impl Default for DirectMailConfig {
     fn default() -> Self {
         Self {
-            region: "cn-hangzhou".into(),
-            endpoint: None,
+            service_url: "http://127.0.0.1:8081/send".into(),
+            token: None,
             from_alias: Some("noreply".into()),
-            timeout: Duration::from_secs(10),
+            timeout: Duration::from_secs(30),
         }
     }
 }
 
 /// Sender for the DirectMail backend.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Sender {
-    client: DmClient,
+    client: reqwest::Client,
     config: DirectMailConfig,
 }
 
 impl Sender {
-    /// Builds a sender. Reads credentials from the environment in order:
-    /// `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET`
-    /// (Alibaba Cloud SDK convention), then `ALIYUN_ACCESS_KEY_ID` /
-    /// `ALIYUN_ACCESS_KEY_SECRET`.
+    /// Builds a sender. No credentials are read here: they belong to the
+    /// Python service, which keeps the Rust binary free of DirectMail secrets.
     pub fn from_config(config: DirectMailConfig) -> Result<Self, SendError> {
-        let ak = env::var("ALIBABA_CLOUD_ACCESS_KEY_ID")
-            .or_else(|_| env::var("ALIYUN_ACCESS_KEY_ID"))
-            .map_err(|_| {
-                SendError::Config(
-                    "missing AccessKey: set ALIBABA_CLOUD_ACCESS_KEY_ID (+ _SECRET) \
-                     or ALIYUN_ACCESS_KEY_ID (+ _SECRET)"
-                        .into(),
-                )
-            })?;
-        let sk = env::var("ALIBABA_CLOUD_ACCESS_KEY_SECRET")
-            .or_else(|_| env::var("ALIYUN_ACCESS_KEY_SECRET"))
-            .map_err(|_| {
-                SendError::Config(
-                    "missing AccessKey secret: set ALIBABA_CLOUD_ACCESS_KEY_SECRET \
-                     or ALIYUN_ACCESS_KEY_SECRET"
-                        .into(),
-                )
-            })?;
-
-        let client = DmClient::new(DmConfig {
-            access_key_id: ak,
-            access_key_secret: sk,
-            region: config.region.clone(),
-            endpoint: config.endpoint.clone(),
-            timeout: config.timeout,
-            use_tls: true,
-        })?;
+        if config.service_url.trim().is_empty() {
+            return Err(SendError::Config(
+                "[send.directmail].service_url must be set".into(),
+            ));
+        }
+        let client = reqwest::Client::builder()
+            .timeout(config.timeout)
+            .build()
+            .map_err(|e| SendError::Config(format!("building HTTP client: {e}")))?;
         Ok(Self { client, config })
     }
 
     /// Unified send entry point (same signature as the direct backend).
     pub async fn send(&self, mail: &Mail) -> Result<Receipt, SendError> {
         mail.validate()?;
-
-        let req = SingleSendMailRequest {
-            account_name: mail.from.clone(),
-            from_alias: mail
-                .from_alias
-                .clone()
-                .or_else(|| self.config.from_alias.clone()),
-            address_type: 1,
-            reply_to_addr: false,
-            to_address: mail.to.clone(),
-            subject: mail.subject.clone(),
-            text_body: mail.text.clone(),
-            html_body: mail.html.clone(),
-            click_trace: false,
-        };
-
-        let receipt = self.client.single_send_mail_async(&req).await?;
-        tracing::info!(receipt = %receipt, "directmail accepted message");
-        Ok(Receipt {
-            backend: crate::BACKEND_NAME,
-            message_id: None,
-            request_id: Some(receipt.request_id),
-            env_id: Some(receipt.env_id),
-        })
+        let alias = mail
+            .from_alias
+            .clone()
+            .or_else(|| self.config.from_alias.clone());
+        self.post(&mail_payload(mail, alias.as_deref())).await
     }
 
-    /// Relays a raw submitted message through DirectMail.
+    /// Relays a raw submitted message through the Python service.
     ///
-    /// The DirectMail API accepts subject plus plain/html bodies, so the raw
-    /// message is parsed; attachments cannot be relayed through this backend
-    /// and are dropped. Use the direct backend when attachments matter.
+    /// The service parses the MIME message, so attachments and multipart
+    /// bodies are preserved instead of being dropped.
     pub async fn send_raw(
         &self,
         from: &str,
         to: &[String],
         raw: &[u8],
     ) -> Result<Receipt, SendError> {
-        let mail = parse_raw_message(from, to, raw)?;
-        self.send(&mail).await
-    }
-}
-
-/// Converts a submitted RFC 5322 message into the fields the DirectMail API
-/// accepts.
-///
-/// The API has no attachment support, so messages carrying attachments are
-/// rejected loudly instead of being delivered with the attachments silently
-/// removed.
-/// Rough visible-text extraction used to recognise body-less HTML such as
-/// `<html><body></body></html>` synthesised by the parser.
-fn visible_html_text(html: &str) -> String {
-    let mut out = String::new();
-    let mut in_tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+        if from.is_empty() || !from.contains('@') {
+            return Err(SendError::InvalidMail(format!("bad from address {from:?}")));
         }
+        if to.is_empty() {
+            return Err(SendError::InvalidMail("no recipients".into()));
+        }
+        self.post(&raw_payload(from, to, raw)).await
     }
-    out.trim().to_owned()
+
+    async fn post(&self, payload: &Value) -> Result<Receipt, SendError> {
+        let mut request = self.client.post(&self.config.service_url).json(payload);
+        if let Some(token) = self
+            .config
+            .token
+            .as_deref()
+            .filter(|token| !token.is_empty())
+        {
+            request = request.bearer_auth(token);
+        }
+        let response = request.send().await.map_err(|e| SendError::Dm {
+            status: None,
+            message: e.to_string(),
+        })?;
+        let status = response.status();
+        let body = response.text().await.unwrap_or_default();
+        if !status.is_success() {
+            return Err(SendError::Dm {
+                status: Some(status.as_u16()),
+                message: body,
+            });
+        }
+        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        Ok(Receipt {
+            backend: crate::BACKEND_NAME,
+            message_id: None,
+            request_id: parsed
+                .get("request_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            env_id: parsed
+                .get("message_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+        })
+    }
 }
 
-fn parse_raw_message(from: &str, to: &[String], raw: &[u8]) -> Result<Mail, SendError> {
-    let message = mail_parser::MessageParser::default()
-        .parse(raw)
-        .ok_or_else(|| SendError::InvalidMail("unparseable submitted message".into()))?;
-    if message.attachments().next().is_some() {
-        return Err(SendError::InvalidMail(
-            "the DirectMail backend cannot relay attachments; use the direct backend".into(),
-        ));
-    }
-    let text = message
-        .body_text(0)
-        .map(|body| body.into_owned())
-        .filter(|body| !body.trim().is_empty());
-    let html = message
-        .body_html(0)
-        .map(|body| body.into_owned())
-        .filter(|body| !visible_html_text(body).is_empty());
-    if text.is_none() && html.is_none() {
-        return Err(SendError::InvalidMail(
-            "submitted message has no text or HTML body".into(),
-        ));
-    }
-    Ok(Mail {
-        from: from.to_owned(),
-        from_alias: None,
-        to: to.to_vec(),
-        subject: message.subject().unwrap_or_default().to_owned(),
-        text,
-        html,
+fn mail_payload(mail: &Mail, from_alias: Option<&str>) -> Value {
+    json!({
+        "from": mail.from,
+        "to": mail.to,
+        "subject": mail.subject,
+        "text": mail.text,
+        "html": mail.html,
+        "from_alias": from_alias,
+    })
+}
+
+fn raw_payload(from: &str, to: &[String], raw: &[u8]) -> Value {
+    json!({
+        "from": from,
+        "to": to,
+        "raw_b64": base64::engine::general_purpose::STANDARD.encode(raw),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Mail;
-
-    /// Serialises the two tests that mutate process environment variables.
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    fn clear_credentials() {
-        unsafe {
-            env::remove_var("ALIBABA_CLOUD_ACCESS_KEY_ID");
-            env::remove_var("ALIBABA_CLOUD_ACCESS_KEY_SECRET");
-            env::remove_var("ALIYUN_ACCESS_KEY_ID");
-            env::remove_var("ALIYUN_ACCESS_KEY_SECRET");
-        }
-    }
 
     #[test]
-    fn missing_credentials_fail_fast() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_credentials();
-        match Sender::from_config(DirectMailConfig::default()) {
-            Ok(_) => panic!("sender construction must fail without credentials"),
-            Err(err) => assert!(matches!(err, SendError::Config(_))),
-        }
-    }
-
-    #[test]
-    fn raw_message_with_attachment_is_rejected_not_stripped() {
-        let raw = concat!(
-            "From: alice@example.com\r\n",
-            "To: bob@remote.org\r\n",
-            "Subject: files\r\n",
-            "MIME-Version: 1.0\r\n",
-            "Content-Type: multipart/mixed; boundary=\"B\"\r\n",
-            "\r\n",
-            "--B\r\n",
-            "Content-Type: text/plain\r\n",
-            "\r\n",
-            "see attachment\r\n",
-            "--B\r\n",
-            "Content-Type: text/plain; name=\"a.txt\"\r\n",
-            "Content-Disposition: attachment; filename=\"a.txt\"\r\n",
-            "\r\n",
-            "data\r\n",
-            "--B--\r\n",
-        );
-        let err = parse_raw_message(
-            "alice@example.com",
-            &["bob@remote.org".into()],
-            raw.as_bytes(),
-        )
-        .expect_err("attachments must be rejected");
-        assert!(err.to_string().contains("attachment"), "{err}");
-    }
-
-    #[test]
-    fn raw_message_without_body_is_rejected() {
-        let raw = b"From: alice@example.com\r\nTo: bob@remote.org\r\n\r\n";
-        let err = parse_raw_message("alice@example.com", &["bob@remote.org".into()], raw)
-            .expect_err("empty body must be rejected");
-        assert!(err.to_string().contains("no text or HTML"), "{err}");
+    fn empty_service_url_is_rejected() {
+        let err = Sender::from_config(DirectMailConfig {
+            service_url: "  ".into(),
+            ..DirectMailConfig::default()
+        })
+        .expect_err("empty URL must fail");
+        assert!(matches!(err, SendError::Config(_)), "{err}");
     }
 
     #[tokio::test]
     async fn invalid_mail_rejected_before_network() {
-        // Credentials are only read while the sender is built, so the lock is
-        // released before the await to keep the future Send-friendly.
-        let sender = {
-            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            unsafe {
-                env::set_var("ALIBABA_CLOUD_ACCESS_KEY_ID", "test");
-                env::set_var("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "test");
-            }
-            Sender::from_config(DirectMailConfig::default()).expect("sender")
-        };
+        let sender = Sender::from_config(DirectMailConfig {
+            // A port nobody listens on: the test must fail on validation,
+            // not on connect.
+            service_url: "http://127.0.0.1:1/send".into(),
+            ..DirectMailConfig::default()
+        })
+        .expect("sender");
         let mail = Mail {
             from: "bad".into(),
             from_alias: None,
@@ -267,8 +182,33 @@ mod tests {
             html: None,
         };
         let err = sender.send(&mail).await.expect_err("must fail");
-        assert!(matches!(err, SendError::InvalidMail(_)));
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_credentials();
+        assert!(matches!(err, SendError::InvalidMail(_)), "{err}");
+    }
+
+    #[test]
+    fn raw_payload_carries_attachments_verbatim() {
+        let raw = b"From: a@b.c\r\nSubject: s\r\n\r\nbody";
+        let payload = raw_payload("a@b.c", &["d@e.f".into()], raw);
+        assert_eq!(payload["from"], "a@b.c");
+        assert_eq!(payload["to"][0], "d@e.f");
+        assert_eq!(
+            payload["raw_b64"],
+            base64::engine::general_purpose::STANDARD.encode(raw)
+        );
+    }
+
+    #[test]
+    fn structured_payload_uses_configured_alias() {
+        let mail = Mail {
+            from: "a@b.c".into(),
+            from_alias: None,
+            to: vec!["d@e.f".into()],
+            subject: "hi".into(),
+            text: Some("body".into()),
+            html: None,
+        };
+        let payload = mail_payload(&mail, Some("noreply"));
+        assert_eq!(payload["from_alias"], "noreply");
+        assert_eq!(payload["subject"], "hi");
     }
 }

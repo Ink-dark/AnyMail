@@ -5,17 +5,14 @@
 //!
 //! * `backend-direct` (default): direct SMTP delivery to the recipient MX
 //!   with self-managed DKIM signing (lettre + its DKIM signer).
-//! * `backend-directmail`: relay through Aliyun DirectMail via [`aliyun-dm`].
-//!   **Retained but not built**: the upstream C/C++ SDK has no advanced
-//!   attachment support, so DirectMail delivery now runs in the standalone
-//!   Python service under `services/directmail`. The Rust code stays here for
-//!   a future native integration.
+//! * `backend-directmail`: relay through the specialized Python service in
+//!   `services/directmail`, which wraps the official Aliyun Python SDK and
+//!   supports advanced attachments. The old native FFI code is kept in
+//!   `directmail_native.rs` but is no longer part of the module tree.
 //!
 //! Both expose the same unified API (`Sender::send(&Mail)`) so the upper
 //! layer never knows which backend is compiled in. Building with zero or
 //! both features triggers `compile_error!`.
-//!
-//! [`aliyun-dm`]: https://crates.io/crates/aliyun-dm
 
 #[cfg(all(feature = "backend-direct", feature = "backend-directmail"))]
 compile_error!("只能启用一个发信后端 feature：backend-direct 与 backend-directmail 互斥");
@@ -53,8 +50,12 @@ pub enum SendError {
     InvalidMail(String),
     #[error("configuration error: {0}")]
     Config(String),
-    #[error(transparent)]
-    Dm(#[from] aliyun_dm::DmError),
+    /// The Python relay failed. `status` is `None` for transport errors.
+    #[error("DirectMail service error (status {status:?}): {message}")]
+    Dm {
+        status: Option<u16>,
+        message: String,
+    },
 }
 
 impl SendError {
@@ -68,7 +69,11 @@ impl SendError {
             #[cfg(feature = "backend-direct")]
             SendError::InvalidMail(_) | SendError::Dkim(_) | SendError::Config(_) => false,
             #[cfg(feature = "backend-directmail")]
-            SendError::Dm(e) => e.is_retryable(),
+            SendError::Dm { status, .. } => {
+                // Connection failures are transient; so are throttling and
+                // 5xx responses from the relay.
+                status.is_none_or(|code| code == 429 || code >= 500)
+            }
             #[cfg(feature = "backend-directmail")]
             SendError::InvalidMail(_) | SendError::Config(_) => false,
         }

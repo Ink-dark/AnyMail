@@ -12,6 +12,26 @@ the C/C++ SDK lacks advanced-attachment support.
 - The native wrapper in `anymail-send/src/directmail.rs` and the
   `aliyun-dm*` crates remain in the repository for a future native port.
 
+## Wiring to AnyMail
+
+Build the Rust binary with the DirectMail backend, which calls this service
+over HTTP instead of linking the C SDK:
+
+```bash
+cargo build --release --no-default-features --features backend-directmail
+```
+
+```toml
+[send]
+backend = "directmail"
+
+[send.directmail]
+service_url = "http://127.0.0.1:8081/send"
+# token = "..."        # must equal RELAY_TOKEN
+from_alias = "noreply"
+timeout_secs = 30
+```
+
 ## Configuration
 
 | Variable | Required | Description |
