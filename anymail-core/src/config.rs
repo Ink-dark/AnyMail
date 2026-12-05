@@ -119,6 +119,16 @@ impl AnyMailConfig {
                 "[api].idempotency_ttl_secs must be > 0".into(),
             ));
         }
+        if self.api.max_event_connections == 0 {
+            return Err(ConfigError::Semantic(
+                "[api].max_event_connections must be > 0".into(),
+            ));
+        }
+        if self.api.event_heartbeat_secs == 0 {
+            return Err(ConfigError::Semantic(
+                "[api].event_heartbeat_secs must be > 0".into(),
+            ));
+        }
         let mut seen_tokens = std::collections::HashSet::new();
         for (index, token) in self.api.tokens.iter().enumerate() {
             if token.token.len() < 16 {
@@ -597,6 +607,10 @@ pub struct ApiConfig {
     pub max_body_bytes: usize,
     /// How long an `Idempotency-Key` response is remembered.
     pub idempotency_ttl_secs: u64,
+    /// Maximum concurrent `/api/v1/events` streams.
+    pub max_event_connections: usize,
+    /// SSE keep-alive interval; also bounds how long a dead peer is detected.
+    pub event_heartbeat_secs: u64,
     /// Bearer tokens. With an empty list the API is disabled.
     pub tokens: Vec<ApiTokenConfig>,
 }
@@ -607,6 +621,8 @@ impl Default for ApiConfig {
             listen: "127.0.0.1:8080".into(),
             max_body_bytes: 25 * 1024 * 1024,
             idempotency_ttl_secs: 24 * 3600,
+            max_event_connections: 128,
+            event_heartbeat_secs: 15,
             tokens: Vec::new(),
         }
     }
@@ -810,6 +826,8 @@ listen = "0.0.0.0:9100"
         assert!(!cfg.api.enabled());
         assert_eq!(cfg.api.idempotency_ttl_secs, 24 * 3600);
         assert_eq!(cfg.api.max_body_bytes, cfg.smtp.max_message_size as usize);
+        assert_eq!(cfg.api.max_event_connections, 128);
+        assert_eq!(cfg.api.event_heartbeat_secs, 15);
     }
 
     const API_SECTION: &str = r#"

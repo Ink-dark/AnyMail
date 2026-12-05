@@ -51,6 +51,7 @@ base64 = { workspace = true }
 chrono = { workspace = true }
 sha2 = { workspace = true }
 uuid = { workspace = true }
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -14,20 +14,25 @@ use anymail_core::queue::OutboundQueue;
 use anymail_store::Database;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::Response;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::Router;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::convert::Infallible;
+use std::sync::Arc;
+use tokio::sync::broadcast;
 
-use crate::http::{authorize, json_response, with_trace_header, ApiError, ApiState};
+use crate::http::{authorize, json_response, with_trace_header, ApiError, ApiState, EventSlot};
 
 /// Routes served by the API listener.
 pub fn router(state: ApiState) -> Router {
     Router::new()
         .route("/api/v1/messages", post(send_message))
         .route("/api/v1/outbound/{batch_id}", get(outbound_status))
+        .route("/api/v1/events", get(events))
         .with_state(state)
 }
 
@@ -241,6 +246,69 @@ async fn outbound_status(
         json_response(StatusCode::OK, &body),
         &trace_id,
     ))
+}
+
+/// `GET /api/v1/events` — server-sent notifications for accepted inbound mail.
+///
+/// Each connection holds one slot in `[api].max_event_connections`; when the
+/// budget is exhausted new clients get 503 with `Retry-After` instead of
+/// queueing in memory. A keep-alive comment is sent every
+/// `[api].event_heartbeat_secs` so dead peers are detected promptly.
+async fn events(State(state): State<ApiState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let principal = authorize(&state, &headers, "events:read")?;
+    let trace_id = principal.trace_id.clone();
+
+    let Some(sender) = state.events.clone() else {
+        return Err(ApiError::unavailable("event stream is not available").with_trace(&trace_id));
+    };
+    let slot = EventSlot::acquire(
+        Arc::clone(&state.active_events),
+        state.config.max_event_connections,
+    )
+    .ok_or_else(|| {
+        ApiError::unavailable("too many concurrent event streams").with_trace(&trace_id)
+    })?;
+
+    let receiver = sender.subscribe();
+    let stream =
+        futures_util::stream::unfold((receiver, slot), |(mut receiver, slot)| async move {
+            match receiver.recv().await {
+                Ok(event) => {
+                    let data = serde_json::to_string(&json!({
+                        "message_id": event.message_id,
+                        "mailbox": event.mailbox,
+                        "sender": event.sender,
+                        "subject": event.subject,
+                        "size": event.size,
+                        "received_at": event.received_at,
+                    }))
+                    .unwrap_or_else(|_| "{}".into());
+                    let item = Event::default()
+                        .event("message")
+                        .id(event.message_id.to_string())
+                        .data(data);
+                    Some((Ok::<_, Infallible>(item), (receiver, slot)))
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => Some((
+                    Ok::<_, Infallible>(Event::default().event("lagged").data(skipped.to_string())),
+                    (receiver, slot),
+                )),
+                Err(broadcast::error::RecvError::Closed) => None,
+            }
+        });
+    let keep_alive = KeepAlive::new()
+        .interval(Duration::from_secs(state.config.event_heartbeat_secs))
+        .text("keep-alive");
+
+    let mut response = Sse::new(stream).keep_alive(keep_alive).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-cache"),
+    );
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", header::HeaderValue::from_static("no"));
+    Ok(with_trace_header(response, &trace_id))
 }
 
 fn optional_idempotency_key(
@@ -869,6 +937,8 @@ mod tests {
                 listen: "127.0.0.1:0".into(),
                 max_body_bytes: 1024 * 1024,
                 idempotency_ttl_secs: 3600,
+                max_event_connections: 128,
+                event_heartbeat_secs: 15,
                 tokens: vec![ApiTokenConfig {
                     token: TOKEN.into(),
                     scopes: vec![
@@ -1287,5 +1357,121 @@ mod tests {
         let response = String::from_utf8_lossy(&response);
         assert!(response.starts_with("HTTP/1.1 202"), "{response}");
         assert!(response.contains("\"status\":\"queued\""), "{response}");
+    }
+
+    #[test]
+    fn event_slots_are_released_on_drop() {
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let first = EventSlot::acquire(Arc::clone(&active), 1).expect("first slot");
+        assert!(EventSlot::acquire(Arc::clone(&active), 1).is_none());
+        drop(first);
+        assert!(EventSlot::acquire(Arc::clone(&active), 1).is_some());
+    }
+
+    #[tokio::test]
+    async fn events_require_authentication() {
+        let state = test_state();
+        let app = router(state);
+        let request = HttpRequest::builder()
+            .uri("/api/v1/events")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Live SSE integration test: receive a published inbound event over a
+    /// real socket, then verify the connection budget rejects a second
+    /// stream while the first is still open.
+    #[tokio::test]
+    async fn streams_inbound_events_and_enforces_connection_cap() {
+        use anymail_smtp::InboundEvent;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (tx, _) = tokio::sync::broadcast::channel(8);
+        let mut state = test_state().with_events(tx.clone());
+        state.config = Arc::new(ApiConfig {
+            max_event_connections: 1,
+            event_heartbeat_secs: 30,
+            ..(*state.config).clone()
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router(state)).await.unwrap();
+        });
+
+        let mut first = tokio::net::TcpStream::connect(addr).await.unwrap();
+        first
+            .write_all(
+                format!(
+                    "GET /api/v1/events HTTP/1.1\r\nHost: {addr}\r\n\
+                     Authorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let headers_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !buffer.windows(4).any(|w| w == b"\r\n\r\n") {
+            let read = tokio::time::timeout_at(headers_deadline, first.read(&mut chunk))
+                .await
+                .expect("headers timeout")
+                .unwrap();
+            assert!(read > 0, "connection closed before headers");
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        let headers = String::from_utf8_lossy(&buffer);
+        assert!(headers.starts_with("HTTP/1.1 200"), "{headers}");
+        assert!(headers.contains("text/event-stream"), "{headers}");
+
+        // A second stream exceeds the configured cap of one.
+        let mut second = tokio::net::TcpStream::connect(addr).await.unwrap();
+        second
+            .write_all(
+                format!(
+                    "GET /api/v1/events HTTP/1.1\r\nHost: {addr}\r\n\
+                     Authorization: Bearer {TOKEN}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut second_buffer = [0u8; 1024];
+        let read = tokio::time::timeout(Duration::from_secs(5), second.read(&mut second_buffer))
+            .await
+            .expect("second response timeout")
+            .unwrap();
+        let response = String::from_utf8_lossy(&second_buffer[..read]);
+        assert!(response.starts_with("HTTP/1.1 503"), "{response}");
+
+        // Publishing one event reaches the live stream.
+        tx.send(InboundEvent {
+            message_id: 42,
+            mailbox: "alice@example.com".into(),
+            sender: "bob@remote.org".into(),
+            subject: "hello".into(),
+            size: 10,
+            received_at: 1,
+        })
+        .unwrap();
+
+        let event_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if String::from_utf8_lossy(&buffer).contains("event: message") {
+                break;
+            }
+            let read = tokio::time::timeout_at(event_deadline, first.read(&mut chunk))
+                .await
+                .expect("event timeout")
+                .unwrap();
+            assert!(read > 0, "connection closed before the event arrived");
+            buffer.extend_from_slice(&chunk[..read]);
+        }
+        let stream = String::from_utf8_lossy(&buffer);
+        assert!(stream.contains("alice@example.com"), "{stream}");
+        assert!(stream.contains("\"message_id\":42"), "{stream}");
     }
 }

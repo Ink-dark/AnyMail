@@ -52,13 +52,20 @@ pub async fn run(config_path: &Path) -> Result<()> {
     // The writer is stateless aside from its root, so one instance can be
     // shared with IMAP while the receiving handler gets its own.
     let imap_maildir = Arc::new(MaildirWriter::new(&config.store.maildir));
-    let handler = Arc::new(MailHandler::new(
-        Arc::clone(&db),
-        MaildirWriter::new(&config.store.maildir),
-        attachments,
-        config.store.attachment_threshold,
-        config.store.mailbox_quota_bytes,
-    ));
+    // One bounded bus shared by the SMTP handler (publisher) and the API
+    // (subscriber). Slow SSE clients observe a `lagged` marker rather than
+    // stalling delivery.
+    let (event_tx, _) = tokio::sync::broadcast::channel(1024);
+    let handler = Arc::new(
+        MailHandler::new(
+            Arc::clone(&db),
+            MaildirWriter::new(&config.store.maildir),
+            attachments,
+            config.store.attachment_threshold,
+            config.store.mailbox_quota_bytes,
+        )
+        .with_events(event_tx.clone()),
+    );
     let throttle = Arc::new(LoginThrottle::from_config(&config.security));
 
     // Authentication failures must be fatal, not silently downgraded: an
@@ -215,7 +222,8 @@ pub async fn run(config_path: &Path) -> Result<()> {
     // listener, so an empty `[api]` section cannot accidentally expose a
     // send endpoint.
     let api_task = if config.api.enabled() {
-        let api_state = crate::api::state(Arc::clone(&db), config.api.clone());
+        let api_state =
+            crate::api::state(Arc::clone(&db), config.api.clone()).with_events(event_tx.clone());
         let api_listen = config.api.listen.clone();
         Some(tokio::spawn(crate::api::serve_api(
             api_state,

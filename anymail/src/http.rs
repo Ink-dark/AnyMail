@@ -6,14 +6,17 @@
 //! request budget; there are no implicit or world-readable credentials.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anymail_core::config::{ApiConfig, ApiTokenConfig};
+use anymail_smtp::InboundEvent;
 use anymail_store::Database;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
+use tokio::sync::broadcast;
 
 /// Shared state for the API router.
 #[derive(Clone)]
@@ -21,6 +24,10 @@ pub struct ApiState {
     pub db: Arc<Database>,
     pub config: Arc<ApiConfig>,
     pub limiter: Arc<TokenRateLimiter>,
+    /// Inbound notifications; `None` when no SMTP handler publishes them.
+    pub events: Option<broadcast::Sender<InboundEvent>>,
+    /// Number of live `/api/v1/events` streams.
+    pub active_events: Arc<AtomicUsize>,
 }
 
 impl ApiState {
@@ -29,7 +36,48 @@ impl ApiState {
             db,
             config: Arc::new(config),
             limiter: Arc::new(TokenRateLimiter::default()),
+            events: None,
+            active_events: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Attaches the inbound event bus used by `/api/v1/events`.
+    pub fn with_events(mut self, events: broadcast::Sender<InboundEvent>) -> Self {
+        self.events = Some(events);
+        self
+    }
+}
+
+/// RAII slot in the SSE connection budget. Dropping the stream (client
+/// disconnect or shutdown) releases the slot.
+pub struct EventSlot {
+    active: Arc<AtomicUsize>,
+}
+
+impl EventSlot {
+    /// Reserves one slot, or `None` when `max` streams are already open.
+    pub fn acquire(active: Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut current = active.load(Ordering::SeqCst);
+        loop {
+            if current >= max {
+                return None;
+            }
+            match active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return Some(Self { active }),
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for EventSlot {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -166,6 +214,17 @@ impl ApiError {
 
     pub fn too_large(message: impl Into<String>) -> Self {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", message)
+    }
+
+    pub fn unavailable(message: impl Into<String>) -> Self {
+        let mut error = Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            message,
+        );
+        error.retryable = true;
+        error.retry_after = Some(Duration::from_secs(5));
+        error
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
@@ -314,6 +373,8 @@ mod tests {
             listen: "127.0.0.1:0".into(),
             max_body_bytes: 1024,
             idempotency_ttl_secs: 60,
+            max_event_connections: 4,
+            event_heartbeat_secs: 15,
             tokens: vec![
                 ApiTokenConfig {
                     token: "token-send-000000".into(),
