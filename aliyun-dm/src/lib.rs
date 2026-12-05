@@ -443,10 +443,7 @@ fn single_send_params(req: &SingleSendMailRequest) -> Result<Params, DmError> {
         "ReplyToAddr",
         if req.reply_to_addr { "true" } else { "false" },
     )?;
-    p.push(
-        "ToAddress",
-        &req.to_address.iter().cloned().collect::<Vec<_>>().join(","),
-    )?;
+    p.push("ToAddress", &req.to_address.to_vec().join(","))?;
     p.push("Subject", &req.subject)?;
     if req.text_body.is_none() && req.html_body.is_none() {
         return Err(DmError::InvalidRequest(

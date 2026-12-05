@@ -131,15 +131,13 @@ pub async fn run(config_path: &Path) -> Result<()> {
 }
 
 /// Resolves once the shutdown flag is set (or the sender is dropped).
-fn wait_stop(mut rx: watch::Receiver<bool>) -> impl std::future::Future<Output = ()> + Send {
-    async move {
-        loop {
-            if *rx.borrow_and_update() {
-                return;
-            }
-            if rx.changed().await.is_err() {
-                return;
-            }
+async fn wait_stop(mut rx: watch::Receiver<bool>) {
+    loop {
+        if *rx.borrow_and_update() {
+            return;
+        }
+        if rx.changed().await.is_err() {
+            return;
         }
     }
 }

@@ -51,10 +51,7 @@ pub fn tls_acceptor(
         .map_err(|e| TlsError::Config(format!("parse {}: {e}", key_path.display())))?
         .ok_or_else(|| TlsError::NoPrivateKey(key_path.display().to_string()))?;
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| TlsError::Config(e.to_string()))?
+    let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certificates, key)
         .map_err(|e| TlsError::Config(e.to_string()))?;

@@ -135,12 +135,16 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_mail_rejected_before_network() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
-            env::set_var("ALIBABA_CLOUD_ACCESS_KEY_ID", "test");
-            env::set_var("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "test");
-        }
-        let sender = Sender::from_config(DirectMailConfig::default()).expect("sender");
+        // Credentials are only read while the sender is built, so the lock is
+        // released before the await to keep the future Send-friendly.
+        let sender = {
+            let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                env::set_var("ALIBABA_CLOUD_ACCESS_KEY_ID", "test");
+                env::set_var("ALIBABA_CLOUD_ACCESS_KEY_SECRET", "test");
+            }
+            Sender::from_config(DirectMailConfig::default()).expect("sender")
+        };
         let mail = Mail {
             from: "bad".into(),
             from_alias: None,
@@ -151,6 +155,7 @@ mod tests {
         };
         let err = sender.send(&mail).await.expect_err("must fail");
         assert!(matches!(err, SendError::InvalidMail(_)));
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         clear_credentials();
     }
 }
