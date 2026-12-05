@@ -165,9 +165,26 @@ pub const BACKEND_NAME: &str = if cfg!(feature = "backend-direct") {
 };
 
 #[cfg(feature = "backend-direct")]
+mod arc;
+#[cfg(feature = "backend-direct")]
 mod direct;
 #[cfg(feature = "backend-direct")]
+mod dkim;
+#[cfg(feature = "backend-direct")]
+mod dmarc_report;
+#[cfg(feature = "backend-direct")]
+mod tls_policy;
+
+#[cfg(feature = "backend-direct")]
+pub use arc::{ArcSigner, ArcSignerConfig};
+#[cfg(feature = "backend-direct")]
 pub use direct::DirectConfig;
+#[cfg(feature = "backend-direct")]
+pub use dkim::{DkimKey, DkimKeyRing, DkimSignerConfig};
+#[cfg(feature = "backend-direct")]
+pub use dmarc_report::{AggregateRecord, DkimAuth, DmarcAggregate, SpfAuth};
+#[cfg(feature = "backend-direct")]
+pub use tls_policy::{MtaStsPolicy, PolicyMode, TlsRequirement};
 
 #[cfg(feature = "backend-directmail")]
 mod directmail;

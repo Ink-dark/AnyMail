@@ -83,6 +83,51 @@ impl AnyMailConfig {
             }
         }
 
+        if self.send.direct.dkim_selector.is_none() && self.send.direct.dkim_key_path.is_some() {
+            return Err(ConfigError::Semantic(
+                "[send.direct] dkim_key_path requires dkim_selector".into(),
+            ));
+        }
+        let mut dkim_selectors = std::collections::HashSet::new();
+        for (index, signer) in self.send.direct.dkim.iter().enumerate() {
+            if signer.domain.trim().is_empty() {
+                return Err(ConfigError::Semantic(format!(
+                    "[[send.direct.dkim]] entry {index} must set a domain (use \"*\" to follow the From domain)"
+                )));
+            }
+            if signer.selector.trim().is_empty() {
+                return Err(ConfigError::Semantic(format!(
+                    "[[send.direct.dkim]] entry {index} must set a selector"
+                )));
+            }
+            if signer.key_path.as_os_str().is_empty() {
+                return Err(ConfigError::Semantic(format!(
+                    "[[send.direct.dkim]] entry {index} must set key_path"
+                )));
+            }
+            let domain = signer
+                .domain
+                .trim()
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            if !dkim_selectors.insert((domain, signer.selector.trim().to_ascii_lowercase())) {
+                return Err(ConfigError::Semantic(format!(
+                    "[[send.direct.dkim]] entry {index} duplicates the selector {:?} for domain {:?}",
+                    signer.selector, signer.domain
+                )));
+            }
+        }
+        if let Some(arc) = &self.send.direct.arc {
+            if arc.domain.trim().is_empty()
+                || arc.selector.trim().is_empty()
+                || arc.key_path.as_os_str().is_empty()
+            {
+                return Err(ConfigError::Semantic(
+                    "[send.direct.arc] requires domain, selector and key_path".into(),
+                ));
+            }
+        }
+
         if self.server.listen.parse::<std::net::SocketAddr>().is_err() {
             return Err(ConfigError::Semantic(format!(
                 "invalid [server].listen {:?}",
@@ -388,6 +433,16 @@ pub struct DirectSection {
     pub dkim_key_path: Option<PathBuf>,
     /// Signing domain override (`d=`); defaults to the From domain.
     pub dkim_domain: Option<String>,
+    /// Additional per-domain keys, enabled for multi-domain deployments and
+    /// selector rotation (`[[send.direct.dkim]]`).
+    pub dkim: Vec<DkimSignerSection>,
+    /// Probe MTA-STS before delivering and require TLS when the recipient
+    /// domain publishes an `enforce` policy.
+    pub mta_sts_probe: bool,
+    /// Probe DANE/TLSA at `_25._tcp.<mx>` and require TLS when present.
+    pub dane_probe: bool,
+    /// ARC sealing key for forwarded mail (`[send.direct.arc]`).
+    pub arc: Option<ArcSignerSection>,
     /// Outbound rate limit in messages/minute; keep low during IP warm-up.
     pub rate_limit_per_minute: u32,
     /// Require STARTTLS for outbound delivery. When true (default), a missing
@@ -399,12 +454,40 @@ pub struct DirectSection {
     pub connect_timeout_secs: u64,
 }
 
+/// `[[send.direct.dkim]]` — one signing key.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DkimSignerSection {
+    /// Signing domain (`d=`); `*` follows the message's From domain.
+    pub domain: String,
+    /// Selector (`s=`), e.g. `20241201`.
+    pub selector: String,
+    /// PKCS#1 PEM private key.
+    pub key_path: PathBuf,
+}
+
+/// `[send.direct.arc]` — ARC sealing (RFC 8617).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArcSignerSection {
+    /// Sealing domain (`d=`).
+    pub domain: String,
+    /// Selector (`s=`).
+    pub selector: String,
+    /// PKCS#1 PEM private key.
+    pub key_path: PathBuf,
+}
+
 impl Default for DirectSection {
     fn default() -> Self {
         Self {
             dkim_selector: Some("default".into()),
             dkim_key_path: None,
             dkim_domain: None,
+            dkim: Vec::new(),
+            mta_sts_probe: true,
+            dane_probe: true,
+            arc: None,
             rate_limit_per_minute: 30,
             require_tls: true,
             opportunistic_tls: true,
@@ -831,6 +914,53 @@ listen = "0.0.0.0:9100"
         assert_eq!(cfg.smtp.local_domains, vec!["yourdomain.com"]);
         assert_eq!(cfg.store.maildir, PathBuf::from("/var/mail/anymail"));
         assert_eq!(cfg.store.oss_bucket.as_deref(), Some("anymail-attachments"));
+    }
+
+    #[test]
+    fn parses_multi_domain_dkim_and_arc() {
+        let raw = sample().replace(
+            "[send.direct]",
+            "[send.direct]\n[[send.direct.dkim]]\ndomain = \"yourdomain.com\"\nselector = \"20241201\"\nkey_path = \"/etc/anymail/dkim-20241201.key\"\n\n[[send.direct.dkim]]\ndomain = \"*\"\nselector = \"wildcard\"\nkey_path = \"/etc/anymail/dkim-wildcard.key\"\n\n[send.direct.arc]\ndomain = \"mail.yourdomain.com\"\nselector = \"arc\"\nkey_path = \"/etc/anymail/arc.key\"",
+        );
+        let cfg = AnyMailConfig::from_toml_str(&raw).expect("valid");
+        assert_eq!(cfg.send.direct.dkim.len(), 2);
+        assert_eq!(cfg.send.direct.dkim[0].selector, "20241201");
+        assert_eq!(cfg.send.direct.dkim[1].domain, "*");
+        let arc = cfg.send.direct.arc.as_ref().expect("arc");
+        assert_eq!(arc.selector, "arc");
+        assert!(cfg.send.direct.mta_sts_probe);
+        assert!(cfg.send.direct.dane_probe);
+    }
+
+    #[test]
+    fn rejects_duplicate_dkim_selectors() {
+        let raw = sample().replace(
+            "[send.direct]",
+            "[send.direct]\n[[send.direct.dkim]]\ndomain = \"Example.com\"\nselector = \"default\"\nkey_path = \"/a.key\"\n\n[[send.direct.dkim]]\ndomain = \"example.com.\"\nselector = \"DEFAULT\"\nkey_path = \"/b.key\"",
+        );
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("duplicate must fail");
+        assert!(err.to_string().contains("duplicates"), "{err}");
+    }
+
+    #[test]
+    fn rejects_half_configured_legacy_dkim() {
+        // `dkim_selector` defaults to Some("default"), so TOML alone cannot
+        // express a key without a selector; exercise `validate` directly.
+        let mut cfg = AnyMailConfig::from_toml_str(&sample()).expect("valid");
+        cfg.send.direct.dkim_selector = None;
+        cfg.send.direct.dkim_key_path = Some(PathBuf::from("/etc/anymail/dkim.key"));
+        let err = cfg.validate().expect_err("key without selector");
+        assert!(err.to_string().contains("dkim_selector"), "{err}");
+    }
+
+    #[test]
+    fn rejects_incomplete_arc_section() {
+        let raw = sample().replace(
+            "[send.direct]",
+            "[send.direct]\n[send.direct.arc]\ndomain = \"mail.yourdomain.com\"",
+        );
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("incomplete arc");
+        assert!(err.to_string().contains("arc"), "{err}");
     }
 
     #[test]

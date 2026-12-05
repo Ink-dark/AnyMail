@@ -14,11 +14,32 @@ pub fn build_sender(config: &AnyMailConfig) -> Result<Sender, SendError> {
     #[cfg(feature = "backend-direct")]
     {
         let direct = &config.send.direct;
+        let dkim_signers = direct
+            .dkim
+            .iter()
+            .map(|signer| anymail_send::DkimSignerConfig {
+                domain: signer.domain.clone(),
+                selector: signer.selector.clone(),
+                key_path: signer.key_path.clone(),
+            })
+            .collect();
+        let arc = direct
+            .arc
+            .as_ref()
+            .map(|arc| anymail_send::ArcSignerConfig {
+                domain: arc.domain.clone(),
+                selector: arc.selector.clone(),
+                key_path: arc.key_path.clone(),
+            });
         Sender::from_config(anymail_send::DirectConfig {
             helo_domain: config.server.helo_domain.clone(),
             dkim_domain: direct.dkim_domain.clone(),
             dkim_selector: direct.dkim_selector.clone(),
             dkim_key_path: direct.dkim_key_path.clone(),
+            dkim_signers,
+            mta_sts_probe: direct.mta_sts_probe,
+            dane_probe: direct.dane_probe,
+            arc,
             connect_timeout: Duration::from_secs(direct.connect_timeout_secs.max(1)),
             require_tls: direct.require_tls,
             opportunistic_tls: direct.opportunistic_tls,

@@ -9,31 +9,15 @@ use std::time::{Duration, Instant};
 
 use hickory_resolver::TokioAsyncResolver;
 use lettre::address::Envelope;
-use lettre::message::dkim::{
-    DkimCanonicalization, DkimCanonicalizationType, DkimConfig, DkimSigningAlgorithm,
-    DkimSigningKey,
-};
 use lettre::message::{Mailbox, Message, MultiPart};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
-use mail_auth::common::crypto::{RsaKey, Sha256};
 use mail_auth::common::headers::HeaderWriter;
-use mail_auth::dkim::{Canonicalization, DkimSigner, Done};
 
+use crate::arc::{ArcSigner, ArcSignerConfig};
+use crate::dkim::{DkimKeyRing, DkimSignerConfig, LegacyDkim};
+use crate::tls_policy::TlsPolicyProbe;
 use crate::{Mail, Receipt, SendError, SendMeta};
-
-/// Headers covered by a raw-message DKIM signature. Missing headers are
-/// skipped by the signer (RFC 6376 §3.4).
-const RAW_DKIM_HEADERS: [&str; 8] = [
-    "From",
-    "To",
-    "Cc",
-    "Subject",
-    "Date",
-    "Message-ID",
-    "MIME-Version",
-    "Content-Type",
-];
 
 /// Configuration for the direct backend.
 #[derive(Debug, Clone)]
@@ -47,6 +31,14 @@ pub struct DirectConfig {
     pub dkim_selector: Option<String>,
     /// Path to the PKCS#1 PEM private key (`RSA PRIVATE KEY`).
     pub dkim_key_path: Option<PathBuf>,
+    /// Additional per-domain keys (`[[send.direct.dkim]]`).
+    pub dkim_signers: Vec<DkimSignerConfig>,
+    /// Probe MTA-STS before delivering to an MX.
+    pub mta_sts_probe: bool,
+    /// Probe DANE/TLSA before delivering to an MX.
+    pub dane_probe: bool,
+    /// Optional ARC sealing key for forwarded messages.
+    pub arc: Option<ArcSignerConfig>,
     /// Connect/read timeout per MX attempt.
     pub connect_timeout: Duration,
     /// Require a successful STARTTLS upgrade before sending. When true
@@ -68,6 +60,10 @@ impl Default for DirectConfig {
             dkim_domain: None,
             dkim_selector: Some("default".into()),
             dkim_key_path: None,
+            dkim_signers: Vec::new(),
+            mta_sts_probe: true,
+            dane_probe: true,
+            arc: None,
             connect_timeout: Duration::from_secs(30),
             require_tls: true,
             opportunistic_tls: true,
@@ -85,60 +81,10 @@ pub struct Sender {
 struct Inner {
     config: DirectConfig,
     resolver: TokioAsyncResolver,
-    dkim_key: Option<DkimKeyMaterial>,
+    dkim: DkimKeyRing,
+    tls_probe: TlsPolicyProbe,
+    arc_signer: Option<ArcSigner>,
     rate: Mutex<(Instant, u32)>,
-}
-
-/// Loaded DKIM key plus the fixed or per-message signing domain.
-struct DkimKeyMaterial {
-    pem: String,
-    selector: String,
-    /// `Some` when `[send.direct].dkim_domain` pins `d=`; otherwise the
-    /// signing domain is derived from each message's `From` header.
-    domain: Option<String>,
-}
-
-impl DkimKeyMaterial {
-    fn structured(&self, domain: &str) -> Result<DkimConfig, SendError> {
-        let key = DkimSigningKey::new(&self.pem, DkimSigningAlgorithm::Rsa)
-            .map_err(|e| SendError::Dkim(format!("parse dkim key: {e}")))?;
-        let headers = [
-            "From",
-            "To",
-            "Subject",
-            "Date",
-            "Message-ID",
-            "MIME-Version",
-        ]
-        .iter()
-        .map(|h| lettre::message::header::HeaderName::new_from_ascii_str(h))
-        .collect();
-        Ok(DkimConfig::new(
-            self.selector.clone(),
-            domain.to_owned(),
-            key,
-            headers,
-            DkimCanonicalization {
-                header: DkimCanonicalizationType::Relaxed,
-                body: DkimCanonicalizationType::Relaxed,
-            },
-        ))
-    }
-
-    fn raw(&self, domain: &str) -> Result<DkimSigner<RsaKey<Sha256>, Done>, SendError> {
-        let key = RsaKey::<Sha256>::from_rsa_pem(&self.pem)
-            .map_err(|e| SendError::Dkim(format!("parse dkim key: {e}")))?;
-        Ok(DkimSigner::from_key(key)
-            .domain(domain.to_owned())
-            .selector(self.selector.clone())
-            .headers(RAW_DKIM_HEADERS)
-            .header_canonicalization(Canonicalization::Relaxed)
-            .body_canonicalization(Canonicalization::Relaxed))
-    }
-
-    fn domain_for(&self, from: &str) -> String {
-        self.domain.clone().unwrap_or_else(|| domain_of(from))
-    }
 }
 
 impl Sender {
@@ -148,28 +94,22 @@ impl Sender {
         let resolver = TokioAsyncResolver::tokio_from_system_conf()
             .map_err(|e| SendError::Config(format!("DNS resolver init: {e}")))?;
 
-        let dkim_key = match (&config.dkim_selector, &config.dkim_key_path) {
-            (Some(selector), Some(path)) => {
-                let pem = std::fs::read_to_string(path)
-                    .map_err(|e| SendError::Config(format!("read dkim key {path:?}: {e}")))?;
-                // Fail at startup, not mid-send, when the key cannot be parsed.
-                DkimSigningKey::new(&pem, DkimSigningAlgorithm::Rsa)
-                    .map_err(|e| SendError::Dkim(format!("parse dkim key: {e}")))?;
-                RsaKey::<Sha256>::from_rsa_pem(&pem)
-                    .map_err(|e| SendError::Dkim(format!("parse dkim key: {e}")))?;
-                Some(DkimKeyMaterial {
-                    pem,
-                    selector: selector.clone(),
-                    domain: config.dkim_domain.clone(),
-                })
-            }
-            (None, None) => None,
-            _ => {
+        let legacy = match (&config.dkim_selector, &config.dkim_key_path) {
+            (Some(selector), Some(path)) => Some(LegacyDkim {
+                domain: config.dkim_domain.clone(),
+                selector: selector.clone(),
+                key_path: path.clone(),
+            }),
+            // A selector without a key (the built-in default) simply means
+            // "send unsigned"; only a key without a selector is ambiguous.
+            (None, None) | (Some(_), None) => None,
+            (None, Some(_)) => {
                 return Err(SendError::Config(
-                    "dkim_selector and dkim_key_path must be set together".into(),
+                    "dkim_key_path requires dkim_selector".into(),
                 ));
             }
         };
+        let dkim = DkimKeyRing::load(legacy, &config.dkim_signers)?;
 
         if config.rate_limit_per_minute == 0 {
             return Err(SendError::Config(
@@ -177,14 +117,28 @@ impl Sender {
             ));
         }
 
+        let arc_signer = match &config.arc {
+            Some(arc) => Some(ArcSigner::from_config(arc)?),
+            None => None,
+        };
+        let tls_probe =
+            TlsPolicyProbe::new(resolver.clone(), config.mta_sts_probe, config.dane_probe);
+
         Ok(Self {
             inner: Arc::new(Inner {
                 config,
                 resolver,
-                dkim_key,
+                dkim,
+                tls_probe,
+                arc_signer,
                 rate: Mutex::new((Instant::now(), 0)),
             }),
         })
+    }
+
+    /// ARC signer configured through `[send.direct.arc]`, if any.
+    pub fn arc_signer(&self) -> Option<&ArcSigner> {
+        self.inner.arc_signer.as_ref()
     }
 
     /// Unified send entry point (same signature as the DirectMail backend).
@@ -321,15 +275,12 @@ impl Sender {
             }
         }
 
-        match &self.inner.dkim_key {
+        match self.inner.dkim.select(&authenticated_domain) {
             Some(key) => {
                 // Sign with the authenticated domain, never with an arbitrary
                 // visible From domain (P0-2). An explicit `dkim_domain` still
                 // pins the key's domain for operators with a dedicated signer.
-                let domain = key
-                    .domain
-                    .clone()
-                    .unwrap_or_else(|| authenticated_domain.clone());
+                let domain = key.signing_domain(&authenticated_domain);
                 let signer = key.raw(&domain)?;
                 let signature = signer
                     .sign(&message)
@@ -353,7 +304,12 @@ impl Sender {
         let mxs = self.resolve_mx(domain).await?;
         let mut last_err = None;
         for mx in mxs {
-            match self.try_deliver(&mx, envelope, raw).await {
+            let policy = self.inner.tls_probe.assess(domain, &mx).await;
+            let require_tls = self.inner.config.require_tls || policy.require_tls;
+            if let Some(reason) = &policy.reason {
+                tracing::info!(domain, mx = %mx, reason, "outbound TLS required by policy");
+            }
+            match self.try_deliver(&mx, envelope, raw, require_tls).await {
                 Ok(()) => return Ok(()),
                 Err(e) => {
                     tracing::warn!(mx = %mx, domain, error = %e, "MX attempt failed");
@@ -401,6 +357,7 @@ impl Sender {
         mx: &str,
         envelope: &Envelope,
         raw: &[u8],
+        require_tls: bool,
     ) -> Result<(), SendError> {
         let client_id = ClientId::Domain(self.inner.config.helo_domain.clone());
 
@@ -420,7 +377,7 @@ impl Sender {
         let starttls_offered = conn
             .server_info()
             .supports_feature(lettre::transport::smtp::extension::Extension::StartTls);
-        if self.inner.config.require_tls {
+        if require_tls {
             // Never leak message content to a passive attacker: a missing or
             // failed upgrade aborts this MX attempt (the queue retries /
             // bounces) instead of continuing in plaintext.
@@ -536,10 +493,11 @@ impl Sender {
             (None, None) => return Err(SendError::InvalidMail("empty body".into())),
         };
 
-        if let Some(key) = &self.inner.dkim_key {
+        if let Some(key) = self.inner.dkim.select(&mail.from) {
             // `d=` follows the From domain by default so DMARC alignment is
-            // preserved across multi-domain deployments.
-            message.sign(&key.structured(&key.domain_for(&mail.from))?);
+            // preserved across multi-domain deployments; a selector rotation
+            // entry can pin it explicitly instead.
+            message.sign(&key.structured(&key.signing_domain(&mail.from))?);
         }
         Ok((message, message_id))
     }

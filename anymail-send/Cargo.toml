@@ -16,6 +16,7 @@ backend-direct = [
     "dep:tokio",
     "dep:uuid",
     "dep:mail-auth",
+    "dep:reqwest",
 ]
 # DirectMail via the specialized Python service in `services/directmail`.
 backend-directmail = [

@@ -11,6 +11,20 @@ backend = "direct"
 [send.direct]
 dkim_selector = "default"
 dkim_key_path = "/etc/anymail/dkim.key"
+# 多域名/多 selector 轮换：每个域名一把 key，同域多个 selector 会轮询使用。
+# [[send.direct.dkim]]
+# domain = "yourdomain.com"      # "*" 表示跟随 From 域
+# selector = "20241201"
+# key_path = "/etc/anymail/dkim-20241201.key"
+#
+# MTA-STS / DANE 探测：命中 enforce 策略或发布 TLSA 的 MX 强制 STARTTLS。
+mta_sts_probe = true
+dane_probe = true
+# 转发邮件时的 ARC 封签（RFC 8617）
+# [send.direct.arc]
+# domain = "mail.yourdomain.com"
+# selector = "arc"
+# key_path = "/etc/anymail/arc.key"
 # 强制出站 STARTTLS：MX 不支持或握手失败时中止本次投递（重试/退信），
 # 绝不明文降级。仅在受控测试环境中才应设为 false。
 require_tls = true
