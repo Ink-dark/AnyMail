@@ -129,6 +129,32 @@ impl AnyMailConfig {
                 "[api].event_heartbeat_secs must be > 0".into(),
             ));
         }
+        if self.api.session_ttl_secs == 0 {
+            return Err(ConfigError::Semantic(
+                "[api].session_ttl_secs must be > 0".into(),
+            ));
+        }
+        if self.api.session_scopes.is_empty() {
+            return Err(ConfigError::Semantic(
+                "[api].session_scopes must grant at least one scope".into(),
+            ));
+        }
+        for scope in &self.api.session_scopes {
+            if !API_SCOPES.contains(&scope.as_str()) {
+                return Err(ConfigError::Semantic(format!(
+                    "[api].session_scopes has unknown scope {scope:?}; known scopes: {}",
+                    API_SCOPES.join(", ")
+                )));
+            }
+        }
+        for origin in &self.api.cors_origins {
+            if origin.is_empty() || origin == "*" || !origin.contains("://") {
+                return Err(ConfigError::Semantic(format!(
+                    "[api].cors_origins entry {origin:?} must be an exact origin such as \
+                     \"https://app.example.com\""
+                )));
+            }
+        }
         let mut seen_tokens = std::collections::HashSet::new();
         for (index, token) in self.api.tokens.iter().enumerate() {
             if token.token.len() < 16 {
@@ -611,6 +637,15 @@ pub struct ApiConfig {
     pub max_event_connections: usize,
     /// SSE keep-alive interval; also bounds how long a dead peer is detected.
     pub event_heartbeat_secs: u64,
+    /// Browser session lifetime.
+    pub session_ttl_secs: u64,
+    /// Scopes granted to an authenticated browser session.
+    pub session_scopes: Vec<String>,
+    /// Exact origins allowed to call the API from a browser. Empty disables
+    /// CORS; wildcards are rejected.
+    pub cors_origins: Vec<String>,
+    /// Mark session cookies `Secure` (keep true behind an HTTPS proxy).
+    pub secure_cookies: bool,
     /// Bearer tokens. With an empty list the API is disabled.
     pub tokens: Vec<ApiTokenConfig>,
 }
@@ -623,6 +658,10 @@ impl Default for ApiConfig {
             idempotency_ttl_secs: 24 * 3600,
             max_event_connections: 128,
             event_heartbeat_secs: 15,
+            session_ttl_secs: 3600,
+            session_scopes: API_SCOPES.iter().map(|s| s.to_string()).collect(),
+            cors_origins: Vec::new(),
+            secure_cookies: true,
             tokens: Vec::new(),
         }
     }
@@ -828,6 +867,10 @@ listen = "0.0.0.0:9100"
         assert_eq!(cfg.api.max_body_bytes, cfg.smtp.max_message_size as usize);
         assert_eq!(cfg.api.max_event_connections, 128);
         assert_eq!(cfg.api.event_heartbeat_secs, 15);
+        assert_eq!(cfg.api.session_ttl_secs, 3600);
+        assert_eq!(cfg.api.session_scopes.len(), API_SCOPES.len());
+        assert!(cfg.api.cors_origins.is_empty());
+        assert!(cfg.api.secure_cookies);
     }
 
     const API_SECTION: &str = r#"
@@ -877,6 +920,23 @@ rate_limit_per_minute = 30
         let raw = format!("{raw}\n[[api.tokens]]\ntoken = \"0123456789abcdef\"\n");
         let err = AnyMailConfig::from_toml_str(&raw).expect_err("duplicate token must fail");
         assert!(err.to_string().contains("duplicate"), "{err}");
+    }
+
+    #[test]
+    fn rejects_wildcard_cors_origin() {
+        let raw = format!("{}\n[api]\ncors_origins = [\"*\"]\n", sample());
+        let err = AnyMailConfig::from_toml_str(&raw).expect_err("wildcard must fail");
+        assert!(err.to_string().contains("cors_origins"), "{err}");
+    }
+
+    #[test]
+    fn accepts_exact_cors_origin() {
+        let raw = format!(
+            "{}\n[api]\ncors_origins = [\"https://app.example.com\"]\n",
+            sample()
+        );
+        let cfg = AnyMailConfig::from_toml_str(&raw).expect("valid");
+        assert_eq!(cfg.api.cors_origins, vec!["https://app.example.com"]);
     }
 
     #[test]

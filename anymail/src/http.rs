@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use anymail_core::config::{ApiConfig, ApiTokenConfig};
 use anymail_smtp::InboundEvent;
 use anymail_store::Database;
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde_json::json;
 use tokio::sync::broadcast;
@@ -28,16 +30,22 @@ pub struct ApiState {
     pub events: Option<broadcast::Sender<InboundEvent>>,
     /// Number of live `/api/v1/events` streams.
     pub active_events: Arc<AtomicUsize>,
+    /// Server-side browser sessions.
+    pub sessions: Arc<SessionStore>,
 }
 
 impl ApiState {
     pub fn new(db: Arc<Database>, config: ApiConfig) -> Self {
+        let sessions = Arc::new(SessionStore::new(Duration::from_secs(
+            config.session_ttl_secs,
+        )));
         Self {
             db,
             config: Arc::new(config),
             limiter: Arc::new(TokenRateLimiter::default()),
             events: None,
             active_events: Arc::new(AtomicUsize::new(0)),
+            sessions,
         }
     }
 
@@ -81,15 +89,116 @@ impl Drop for EventSlot {
     }
 }
 
+/// Name of the browser session cookie.
+pub const SESSION_COOKIE: &str = "anymail_session";
+
+/// How the request authenticated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthMethod {
+    Bearer,
+    Session,
+}
+
 /// An authenticated API caller.
 #[derive(Debug, Clone)]
 pub struct Principal {
-    /// The bearer token, used as the idempotency tenant key.
+    /// Idempotency tenant key: the bearer token, or `session:<account>`.
     pub token: String,
     /// Granted scopes.
     pub scopes: Vec<String>,
     /// Per-request correlation id echoed in the response.
     pub trace_id: String,
+    pub method: AuthMethod,
+    /// Account name when authenticated through a browser session.
+    pub account: Option<String>,
+}
+
+/// A server-side browser session.
+#[derive(Debug, Clone)]
+pub struct Session {
+    pub account: String,
+    /// Token echoed by the client in `X-CSRF-Token` for unsafe methods.
+    pub csrf: String,
+    pub expires_at: Instant,
+}
+
+/// In-memory session table with a hard capacity and lazy expiry.
+pub struct SessionStore {
+    inner: Mutex<HashMap<String, Session>>,
+    ttl: Duration,
+    capacity: usize,
+}
+
+impl SessionStore {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+            ttl,
+            capacity: 4096,
+        }
+    }
+
+    /// Creates a session, returning `(cookie token, csrf token)`.
+    pub fn create(&self, account: &str) -> Option<(String, String)> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.retain(|_, session| session.expires_at > now);
+        if inner.len() >= self.capacity {
+            return None;
+        }
+        let token = random_token();
+        let csrf = random_token();
+        inner.insert(
+            token.clone(),
+            Session {
+                account: account.to_owned(),
+                csrf: csrf.clone(),
+                expires_at: now + self.ttl,
+            },
+        );
+        Some((token, csrf))
+    }
+
+    /// Returns `(account, csrf)` for a live session, dropping expired rows.
+    pub fn validate(&self, token: &str) -> Option<(String, String)> {
+        let now = Instant::now();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        match inner.get(token) {
+            Some(session) if session.expires_at > now => {
+                Some((session.account.clone(), session.csrf.clone()))
+            }
+            Some(_) => {
+                inner.remove(token);
+                None
+            }
+            None => None,
+        }
+    }
+
+    pub fn remove(&self, token: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.remove(token);
+    }
+}
+
+fn random_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
+}
+
+/// Extracts the session cookie value from a `Cookie` header.
+pub fn session_cookie(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::COOKIE)?.to_str().ok()?;
+    for pair in raw.split(';') {
+        let (name, value) = pair.trim().split_once('=')?;
+        if name == SESSION_COOKIE && !value.is_empty() {
+            return Some(value.to_owned());
+        }
+    }
+    None
 }
 
 /// Generates a short correlation id.
@@ -286,13 +395,75 @@ impl IntoResponse for ApiError {
     }
 }
 
-/// Extracts and validates a bearer token, then checks `required_scope`.
+/// Authenticates a request with either a bearer token or a browser session
+/// cookie, then applies the same scope engine.
+///
+/// Cookie-authenticated unsafe methods additionally require `X-CSRF-Token`;
+/// bearer tokens are not ambient credentials and are exempt. An explicit
+/// `Authorization` header always wins, so a broken cookie cannot downgrade a
+/// machine client.
 pub fn authorize(
     state: &ApiState,
     headers: &HeaderMap,
+    method: &Method,
     required_scope: &str,
 ) -> Result<Principal, ApiError> {
     let trace_id = new_trace_id();
+    if headers.contains_key(header::AUTHORIZATION) {
+        return authorize_bearer(state, headers, required_scope, trace_id);
+    }
+
+    let Some(token) = session_cookie(headers) else {
+        return Err(
+            ApiError::unauthorized("missing bearer token or session cookie").with_trace(&trace_id),
+        );
+    };
+    let Some((account, csrf)) = state.sessions.validate(&token) else {
+        return Err(ApiError::unauthorized("session expired or unknown").with_trace(&trace_id));
+    };
+
+    if !matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        let provided = headers
+            .get("x-csrf-token")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        if !constant_time_eq(provided.as_bytes(), csrf.as_bytes()) {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "csrf_token_invalid",
+                "X-CSRF-Token is missing or does not match the session",
+            )
+            .with_trace(&trace_id));
+        }
+    }
+
+    if !state
+        .config
+        .session_scopes
+        .iter()
+        .any(|scope| scope == required_scope)
+    {
+        return Err(
+            ApiError::forbidden(format!("session is not allowed to use {required_scope}"))
+                .with_trace(&trace_id),
+        );
+    }
+
+    Ok(Principal {
+        token: format!("session:{account}"),
+        scopes: state.config.session_scopes.clone(),
+        trace_id,
+        method: AuthMethod::Session,
+        account: Some(account),
+    })
+}
+
+fn authorize_bearer(
+    state: &ApiState,
+    headers: &HeaderMap,
+    required_scope: &str,
+    trace_id: String,
+) -> Result<Principal, ApiError> {
     let raw = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -339,7 +510,100 @@ pub fn authorize(
         token: token.token.clone(),
         scopes: token.scopes.clone(),
         trace_id,
+        method: AuthMethod::Bearer,
+        account: None,
     })
+}
+
+/// Applies CORS (exact allowlist) and hardening headers to every API
+/// response, including errors and event streams.
+pub async fn guard(State(state): State<ApiState>, request: Request, next: Next) -> Response {
+    let origin = request
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+    let allowed = origin
+        .as_deref()
+        .filter(|origin| state.config.cors_origins.iter().any(|o| o == origin))
+        .map(str::to_owned);
+
+    if request.method() == Method::OPTIONS {
+        if origin.is_some() && allowed.is_none() {
+            let mut response =
+                ApiError::forbidden("origin is not in the CORS allowlist").into_response();
+            add_security_headers(&mut response);
+            return response;
+        }
+        let mut response = StatusCode::NO_CONTENT.into_response();
+        if let Some(origin) = &allowed {
+            add_cors_headers(&mut response, origin);
+        }
+        add_security_headers(&mut response);
+        return response;
+    }
+
+    let mut response = next.run(request).await;
+    if let Some(origin) = &allowed {
+        add_cors_headers(&mut response, origin);
+    } else if origin.is_some() {
+        response
+            .headers_mut()
+            .append(header::VARY, header::HeaderValue::from_static("Origin"));
+    }
+    add_security_headers(&mut response);
+    response
+}
+
+fn add_cors_headers(response: &mut Response, origin: &str) {
+    let headers = response.headers_mut();
+    if let Ok(value) = header::HeaderValue::from_str(origin) {
+        headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+    }
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
+        header::HeaderValue::from_static("true"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_METHODS,
+        header::HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_ALLOW_HEADERS,
+        header::HeaderValue::from_static(
+            "Authorization, Content-Type, Idempotency-Key, X-CSRF-Token",
+        ),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_MAX_AGE,
+        header::HeaderValue::from_static("600"),
+    );
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        header::HeaderValue::from_static("x-trace-id, Idempotency-Replayed"),
+    );
+    headers.append(header::VARY, header::HeaderValue::from_static("Origin"));
+}
+
+fn add_security_headers(response: &mut Response) {
+    let headers = response.headers_mut();
+    for (name, value) in [
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "DENY"),
+        ("referrer-policy", "no-referrer"),
+        (
+            "content-security-policy",
+            "default-src 'none'; frame-ancestors 'none'",
+        ),
+        ("cross-origin-resource-policy", "same-origin"),
+    ] {
+        if let (Ok(name), Ok(value)) = (
+            header::HeaderName::from_bytes(name.as_bytes()),
+            header::HeaderValue::from_str(value),
+        ) {
+            headers.insert(name, value);
+        }
+    }
 }
 
 /// Builds a JSON response without axum's optional `json` feature (which
@@ -387,6 +651,7 @@ mod tests {
                     rate_limit_per_minute: 60,
                 },
             ],
+            ..ApiConfig::default()
         };
         ApiState::new(db, config)
     }
@@ -420,7 +685,7 @@ mod tests {
     #[test]
     fn rejects_missing_and_malformed_headers() {
         let state = state();
-        let err = authorize(&state, &HeaderMap::new(), "mail:send").unwrap_err();
+        let err = authorize(&state, &HeaderMap::new(), &Method::GET, "mail:send").unwrap_err();
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
         assert!(!err.trace_id.is_empty());
 
@@ -429,21 +694,39 @@ mod tests {
             header::AUTHORIZATION,
             header::HeaderValue::from_static("Basic abc"),
         );
-        let err = authorize(&state, &headers, "mail:send").unwrap_err();
+        let err = authorize(&state, &headers, &Method::GET, "mail:send").unwrap_err();
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
 
-        let err = authorize(&state, &bearer("wrong-token-00000"), "mail:send").unwrap_err();
+        let err = authorize(
+            &state,
+            &bearer("wrong-token-00000"),
+            &Method::GET,
+            "mail:send",
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::UNAUTHORIZED);
     }
 
     #[test]
     fn enforces_scopes() {
         let state = state();
-        let principal =
-            authorize(&state, &bearer("token-read-111111"), "outbound:read").expect("authorised");
+        let principal = authorize(
+            &state,
+            &bearer("token-read-111111"),
+            &Method::GET,
+            "outbound:read",
+        )
+        .expect("authorised");
+        assert_eq!(principal.method, AuthMethod::Bearer);
         assert!(principal.scopes.iter().any(|s| s == "outbound:read"));
 
-        let err = authorize(&state, &bearer("token-read-111111"), "mail:send").unwrap_err();
+        let err = authorize(
+            &state,
+            &bearer("token-read-111111"),
+            &Method::GET,
+            "mail:send",
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::FORBIDDEN);
         assert_eq!(err.code, "insufficient_scope");
     }
@@ -451,15 +734,39 @@ mod tests {
     #[test]
     fn rate_limit_is_per_token_and_reports_retry_after() {
         let state = state();
-        assert!(authorize(&state, &bearer("token-send-000000"), "mail:send").is_ok());
-        assert!(authorize(&state, &bearer("token-send-000000"), "mail:send").is_ok());
-        let err = authorize(&state, &bearer("token-send-000000"), "mail:send").unwrap_err();
+        assert!(authorize(
+            &state,
+            &bearer("token-send-000000"),
+            &Method::GET,
+            "mail:send"
+        )
+        .is_ok());
+        assert!(authorize(
+            &state,
+            &bearer("token-send-000000"),
+            &Method::GET,
+            "mail:send"
+        )
+        .is_ok());
+        let err = authorize(
+            &state,
+            &bearer("token-send-000000"),
+            &Method::GET,
+            "mail:send",
+        )
+        .unwrap_err();
         assert_eq!(err.status, StatusCode::TOO_MANY_REQUESTS);
         assert!(err.retryable);
         assert!(err.retry_after.unwrap() <= Duration::from_secs(60));
 
         // A different token has its own budget.
-        assert!(authorize(&state, &bearer("token-read-111111"), "outbound:read").is_ok());
+        assert!(authorize(
+            &state,
+            &bearer("token-read-111111"),
+            &Method::GET,
+            "outbound:read"
+        )
+        .is_ok());
     }
 
     #[test]
@@ -472,6 +779,66 @@ mod tests {
             .check_at("t", 1, start + Duration::from_secs(61))
             .is_ok());
         limiter.purge(start + Duration::from_secs(300));
+    }
+
+    #[test]
+    fn sessions_expire_and_can_be_removed() {
+        let store = SessionStore::new(Duration::from_secs(60));
+        let (token, csrf) = store.create("alice@example.com").expect("session");
+        let (account, stored_csrf) = store.validate(&token).expect("live");
+        assert_eq!(account, "alice@example.com");
+        assert_eq!(stored_csrf, csrf);
+        store.remove(&token);
+        assert!(store.validate(&token).is_none());
+
+        let expired = SessionStore::new(Duration::ZERO);
+        let (token, _) = expired.create("bob@example.com").expect("session");
+        assert!(expired.validate(&token).is_none());
+    }
+
+    #[test]
+    fn session_cookie_parsing_ignores_other_cookies() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            header::HeaderValue::from_static("theme=dark; anymail_session=abc123; other=1"),
+        );
+        assert_eq!(session_cookie(&headers).as_deref(), Some("abc123"));
+        assert!(session_cookie(&HeaderMap::new()).is_none());
+    }
+
+    #[test]
+    fn cookie_auth_requires_csrf_for_unsafe_methods() {
+        let state = state();
+        let (token, csrf) = state.sessions.create("alice@example.com").expect("session");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::COOKIE,
+            header::HeaderValue::from_str(&format!("anymail_session={token}")).unwrap(),
+        );
+
+        let principal =
+            authorize(&state, &headers, &Method::GET, "outbound:read").expect("GET is safe");
+        assert_eq!(principal.method, AuthMethod::Session);
+        assert_eq!(principal.token, "session:alice@example.com");
+
+        let err = authorize(&state, &headers, &Method::POST, "mail:send").unwrap_err();
+        assert_eq!(err.status, StatusCode::FORBIDDEN);
+        assert_eq!(err.code, "csrf_token_invalid");
+
+        headers.insert(
+            "x-csrf-token",
+            header::HeaderValue::from_str(&csrf).unwrap(),
+        );
+        assert!(authorize(&state, &headers, &Method::POST, "mail:send").is_ok());
+
+        headers.insert("x-csrf-token", header::HeaderValue::from_static("wrong"));
+        assert_eq!(
+            authorize(&state, &headers, &Method::POST, "mail:send")
+                .unwrap_err()
+                .code,
+            "csrf_token_invalid"
+        );
     }
 
     #[test]

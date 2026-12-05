@@ -13,7 +13,7 @@ use anymail_core::config::ApiConfig;
 use anymail_core::queue::OutboundQueue;
 use anymail_store::Database;
 use axum::extract::{Path, Request, State};
-use axum::http::{header, HeaderMap, StatusCode};
+use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -25,15 +25,24 @@ use std::convert::Infallible;
 use std::sync::Arc;
 use tokio::sync::broadcast;
 
-use crate::http::{authorize, json_response, with_trace_header, ApiError, ApiState, EventSlot};
+use crate::http::{
+    authorize, json_response, new_trace_id, session_cookie, with_trace_header, ApiError, ApiState,
+    EventSlot, SESSION_COOKIE,
+};
 
 /// Routes served by the API listener.
 pub fn router(state: ApiState) -> Router {
+    let guard_state = state.clone();
     Router::new()
         .route("/api/v1/messages", post(send_message))
         .route("/api/v1/outbound/{batch_id}", get(outbound_status))
         .route("/api/v1/events", get(events))
+        .route("/api/v1/session", post(login).delete(logout))
         .with_state(state)
+        .layer(axum::middleware::from_fn_with_state(
+            guard_state,
+            crate::http::guard,
+        ))
 }
 
 /// Binds the API listener and serves until `shutdown` resolves.
@@ -58,8 +67,14 @@ async fn send_message(
     headers: HeaderMap,
     request: Request,
 ) -> Result<Response, ApiError> {
-    let principal = authorize(&state, &headers, "mail:send")?;
-    tracing::debug!(scopes = ?principal.scopes, "authorised API send");
+    let method = request.method().clone();
+    let principal = authorize(&state, &headers, &method, "mail:send")?;
+    tracing::debug!(
+        scopes = ?principal.scopes,
+        auth = ?principal.method,
+        account = principal.account.as_deref().unwrap_or(""),
+        "authorised API send"
+    );
     let trace_id = principal.trace_id.clone();
 
     let content_type = headers
@@ -183,7 +198,7 @@ async fn outbound_status(
     headers: HeaderMap,
     Path(batch_id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let principal = authorize(&state, &headers, "outbound:read")?;
+    let principal = authorize(&state, &headers, &Method::GET, "outbound:read")?;
     let trace_id = principal.trace_id.clone();
 
     let valid = !batch_id.is_empty()
@@ -248,6 +263,135 @@ async fn outbound_status(
     ))
 }
 
+/// `POST /api/v1/session` — exchanges mailbox credentials for an HttpOnly
+/// session cookie and a CSRF token.
+///
+/// The response is deliberately identical for unknown accounts and wrong
+/// passwords, and carries `Cache-Control: no-store`.
+async fn login(State(state): State<ApiState>, request: Request) -> Result<Response, ApiError> {
+    let trace_id = new_trace_id();
+    let content_type = request
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if !content_type.starts_with("application/json") {
+        return Err(ApiError::new(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported_media_type",
+            "Content-Type must be application/json",
+        )
+        .with_trace(&trace_id));
+    }
+    let limit = 8 * 1024;
+    let body = axum::body::to_bytes(request.into_body(), limit)
+        .await
+        .map_err(|_| {
+            ApiError::too_large(format!("login body exceeds {limit} bytes")).with_trace(&trace_id)
+        })?;
+    let value: Value = serde_json::from_slice(&body).map_err(|_| {
+        ApiError::bad_request("login body must be a JSON object").with_trace(&trace_id)
+    })?;
+    let account = value
+        .get("account")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let password = value
+        .get("password")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    if account.is_empty() || account.len() > 320 || password.is_empty() {
+        return Err(
+            ApiError::bad_request("account and password are required").with_trace(&trace_id)
+        );
+    }
+
+    // Brute-force guard. The key is account-scoped so one noisy client cannot
+    // exhaust the budget for every user.
+    if let Err(delay) = state.limiter.check(&format!("login:{account}"), 10) {
+        return Err(ApiError::rate_limited(delay).with_trace(&trace_id));
+    }
+
+    let db = Arc::clone(&state.db);
+    let verify_account = account.clone();
+    let verify_password = password.clone();
+    let valid =
+        tokio::task::spawn_blocking(move || db.verify_account(&verify_account, &verify_password))
+            .await
+            .map_err(|err| {
+                tracing::error!(error = %err, "password verification task failed");
+                ApiError::internal("could not verify credentials").with_trace(&trace_id)
+            })?
+            .map_err(|err| {
+                tracing::error!(error = %err, "password verification failed");
+                ApiError::internal("could not verify credentials").with_trace(&trace_id)
+            })?;
+    if !valid {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "account or password is incorrect",
+        )
+        .with_trace(&trace_id));
+    }
+
+    let Some((token, csrf)) = state.sessions.create(&account) else {
+        return Err(ApiError::unavailable("session capacity exhausted").with_trace(&trace_id));
+    };
+    let ttl = state.config.session_ttl_secs;
+    let mut cookie =
+        format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={ttl}");
+    if state.config.secure_cookies {
+        cookie.push_str("; Secure");
+    }
+
+    let mut response = json_response(
+        StatusCode::OK,
+        &json!({
+            "account": account,
+            "csrf_token": csrf,
+            "expires_in": ttl,
+            "trace_id": trace_id,
+        }),
+    );
+    let headers = response.headers_mut();
+    if let Ok(value) = header::HeaderValue::from_str(&cookie) {
+        headers.insert(header::SET_COOKIE, value);
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(with_trace_header(response, &trace_id))
+}
+
+/// `DELETE /api/v1/session` — invalidates the current session cookie.
+async fn logout(State(state): State<ApiState>, headers: HeaderMap) -> Result<Response, ApiError> {
+    let trace_id = new_trace_id();
+    if let Some(token) = session_cookie(&headers) {
+        state.sessions.remove(&token);
+    }
+    let mut response = json_response(
+        StatusCode::OK,
+        &json!({ "status": "logged_out", "trace_id": trace_id }),
+    );
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        header::HeaderValue::from_static(
+            "anymail_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0",
+        ),
+    );
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(with_trace_header(response, &trace_id))
+}
+
 /// `GET /api/v1/events` — server-sent notifications for accepted inbound mail.
 ///
 /// Each connection holds one slot in `[api].max_event_connections`; when the
@@ -255,7 +399,7 @@ async fn outbound_status(
 /// queueing in memory. A keep-alive comment is sent every
 /// `[api].event_heartbeat_secs` so dead peers are detected promptly.
 async fn events(State(state): State<ApiState>, headers: HeaderMap) -> Result<Response, ApiError> {
-    let principal = authorize(&state, &headers, "events:read")?;
+    let principal = authorize(&state, &headers, &Method::GET, "events:read")?;
     let trace_id = principal.trace_id.clone();
 
     let Some(sender) = state.events.clone() else {
@@ -948,6 +1092,7 @@ mod tests {
                     ],
                     rate_limit_per_minute: 1000,
                 }],
+                ..ApiConfig::default()
             },
         )
     }
@@ -1473,5 +1618,185 @@ mod tests {
         let stream = String::from_utf8_lossy(&buffer);
         assert!(stream.contains("alice@example.com"), "{stream}");
         assert!(stream.contains("\"message_id\":42"), "{stream}");
+    }
+
+    fn seed_account(state: &ApiState, account: &str, password: &str) {
+        use argon2::password_hash::SaltString;
+        use argon2::{Argon2, PasswordHasher};
+        let salt = SaltString::from_b64("c2FsdC1mb3ItdGVzdA").unwrap();
+        let hash = Argon2::default()
+            .hash_password(password.as_bytes(), &salt)
+            .unwrap()
+            .to_string();
+        state.db.upsert_account(account, &hash).unwrap();
+    }
+
+    async fn login(
+        app: &Router,
+        account: &str,
+        password: &str,
+    ) -> (StatusCode, Option<String>, Option<String>) {
+        let body = format!(r#"{{"account":"{account}","password":"{password}"}}"#);
+        let request = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/v1/session")
+            .header("content-type", "application/json")
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let cookie = response
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.split(';').next().unwrap_or_default().to_owned());
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        let csrf = json["csrf_token"].as_str().map(str::to_owned);
+        (status, cookie, csrf)
+    }
+
+    #[tokio::test]
+    async fn session_login_csrf_logout_flow() {
+        let state = test_state();
+        seed_account(&state, "alice@example.com", "correct-horse");
+        let app = router(state.clone());
+
+        let (status, cookie, _csrf) = login(&app, "alice@example.com", "wrong").await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(cookie.is_none());
+
+        let (status, cookie, csrf) = login(&app, "alice@example.com", "correct-horse").await;
+        assert_eq!(status, StatusCode::OK);
+        let cookie = cookie.expect("cookie");
+        assert!(cookie.starts_with("anymail_session="));
+        let csrf = csrf.expect("csrf token");
+
+        // Safe request with the cookie only.
+        let request = HttpRequest::builder()
+            .uri("/api/v1/outbound/00000000-0000-0000-0000-000000000000")
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+        // Unsafe request without CSRF is rejected.
+        let body = multipart_body(&basic_parts());
+        let without_csrf = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/v1/messages")
+            .header("cookie", &cookie)
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={}", boundary()),
+            )
+            .body(Body::from(body.clone()))
+            .unwrap();
+        let response = app.clone().oneshot(without_csrf).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let with_csrf = HttpRequest::builder()
+            .method("POST")
+            .uri("/api/v1/messages")
+            .header("cookie", &cookie)
+            .header("x-csrf-token", &csrf)
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={}", boundary()),
+            )
+            .body(Body::from(body))
+            .unwrap();
+        let response = app.clone().oneshot(with_csrf).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+
+        // Logout invalidates the session server-side.
+        let logout = HttpRequest::builder()
+            .method("DELETE")
+            .uri("/api/v1/session")
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(logout).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let request = HttpRequest::builder()
+            .uri("/api/v1/outbound/00000000-0000-0000-0000-000000000000")
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn cors_is_exact_and_security_headers_are_present() {
+        let mut state = test_state();
+        state.config = Arc::new(ApiConfig {
+            cors_origins: vec!["https://app.example.com".into()],
+            ..(*state.config).clone()
+        });
+        let app = router(state);
+
+        let preflight = HttpRequest::builder()
+            .method("OPTIONS")
+            .uri("/api/v1/messages")
+            .header("origin", "https://app.example.com")
+            .header("access-control-request-method", "POST")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(preflight).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "https://app.example.com"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .unwrap(),
+            "true"
+        );
+        assert_eq!(
+            response.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+
+        let denied = HttpRequest::builder()
+            .method("OPTIONS")
+            .uri("/api/v1/messages")
+            .header("origin", "https://evil.example")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(denied).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert!(response
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none());
+
+        // Real responses echo the allowed origin, including auth failures.
+        let request = HttpRequest::builder()
+            .uri("/api/v1/outbound/abc")
+            .header("origin", "https://app.example.com")
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .unwrap(),
+            "https://app.example.com"
+        );
+        assert_eq!(response.headers().get("x-frame-options").unwrap(), "DENY");
+        assert!(response.headers().get("content-security-policy").is_some());
     }
 }
