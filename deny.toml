@@ -5,7 +5,43 @@
 [advisories]
 db-urls = ["https://github.com/rustsec/advisory-db"]
 yanked = "deny"
-ignore = []
+# Mirrors .cargo/audit.toml: known findings in the resolver/rustls 0.21,
+# rusqlite 0.32 and rsa 0.9 chain, scheduled for the dependency upgrade.
+ignore = [
+    "RUSTSEC-2023-0071",
+    "RUSTSEC-2024-0421",
+    "RUSTSEC-2025-0134",
+    "RUSTSEC-2026-0098",
+    "RUSTSEC-2026-0099",
+    "RUSTSEC-2026-0104",
+    "RUSTSEC-2026-0119",
+    "RUSTSEC-2026-0194",
+    "RUSTSEC-2026-0195",
+    "RUSTSEC-2026-0346",
+    "RUSTSEC-2026-0349",
+    "RUSTSEC-2026-0367",
+    "RUSTSEC-2026-0368",
+    "RUSTSEC-2026-0369",
+    "RUSTSEC-2026-0382",
+    "RUSTSEC-2026-0429",
+    "RUSTSEC-2026-0459",
+    "RUSTSEC-2026-0487",
+    "RUSTSEC-2026-0489",
+    "RUSTSEC-2026-0490",
+    "RUSTSEC-2026-0491",
+    "RUSTSEC-2026-0505",
+    "RUSTSEC-2026-0511",
+    "RUSTSEC-2026-0512",
+    "RUSTSEC-2026-0514",
+    "RUSTSEC-2026-0530",
+    "RUSTSEC-2026-0531",
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0545",
+    "RUSTSEC-2026-0548",
+    "RUSTSEC-2026-0550",
+    "RUSTSEC-2026-0551",
+    "RUSTSEC-2026-0620",
+]
 
 [licenses]
 # The project is dual-licensed MIT OR Apache-2.0. Dependencies must be

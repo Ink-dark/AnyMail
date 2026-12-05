@@ -506,6 +506,11 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().unwrap());
         let mut config = AnyMailConfig::default();
         config.send.direct.dkim_selector = None;
+        #[cfg(feature = "backend-directmail")]
+        {
+            config.send.backend = anymail_core::SendBackend::DirectMail;
+            config.send.directmail.token = Some("test-token".into());
+        }
         let sender = build_sender(&config).expect("sender");
         let worker = Arc::new(QueueWorker::new(
             Arc::clone(&db),

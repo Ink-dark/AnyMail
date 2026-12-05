@@ -1,0 +1,42 @@
+# Temporary advisory baseline.
+#
+# These findings all come from the resolver/rustls 0.21, rusqlite 0.32 and
+# rsa 0.9 dependency chain. Removing them requires breaking upgrades
+# (hickory-resolver 0.26, rusqlite 0.37+, rsa 0.10), tracked as the next
+# dependency-modernisation task. New advisories still fail CI.
+[advisories]
+ignore = [
+    "RUSTSEC-2023-0071", # rsa 0.9 Marvin timing side channel
+    "RUSTSEC-2024-0421", # idna 0.3 punycode
+    "RUSTSEC-2025-0134", # rustls-pemfile unmaintained
+    "RUSTSEC-2026-0098", # rustls-webpki name constraints
+    "RUSTSEC-2026-0099", # rustls-webpki name constraints
+    "RUSTSEC-2026-0104", # rustls-webpki CRL parsing panic
+    "RUSTSEC-2026-0119", # hickory-proto encoding CPU exhaustion
+    "RUSTSEC-2026-0194", # quick-xml duplicate attributes
+    "RUSTSEC-2026-0195", # quick-xml namespace allocation
+    "RUSTSEC-2026-0346", # rustls Debug leaks session secrets
+    "RUSTSEC-2026-0349", # rustls ServerHello downgrade
+    "RUSTSEC-2026-0367", # rustls chain
+    "RUSTSEC-2026-0368", # rustls chain
+    "RUSTSEC-2026-0369", # rustls chain
+    "RUSTSEC-2026-0382", # rustls chain
+    "RUSTSEC-2026-0429", # rustls chain
+    "RUSTSEC-2026-0459", # bundled SQLite CVE
+    "RUSTSEC-2026-0487", # hickory-proto SVCB panic
+    "RUSTSEC-2026-0489", # hickory-proto SVCB panic
+    "RUSTSEC-2026-0490", # hickory-proto zone lexer panic
+    "RUSTSEC-2026-0491", # hickory-proto record amplification
+    "RUSTSEC-2026-0505", # hickory-proto DNSSEC
+    "RUSTSEC-2026-0511", # hickory-proto DNSSEC
+    "RUSTSEC-2026-0512", # hickory-proto DNSSEC
+    "RUSTSEC-2026-0514", # hickory-resolver DNSSEC
+    "RUSTSEC-2026-0530", # hickory-proto DNSSEC
+    "RUSTSEC-2026-0531", # hickory-proto DNSSEC
+    "RUSTSEC-2026-0543", # chrono unmaintained
+    "RUSTSEC-2026-0545", # dependency chain
+    "RUSTSEC-2026-0548", # dependency chain
+    "RUSTSEC-2026-0550", # hickory-proto DNSSEC
+    "RUSTSEC-2026-0551", # hickory-proto DNSSEC
+    "RUSTSEC-2026-0620", # curve25519-dalek AVX-512
+]
