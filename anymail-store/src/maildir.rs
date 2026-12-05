@@ -101,7 +101,15 @@ impl MaildirWriter {
         }
 
         match std::fs::rename(&tmp, &dest) {
-            Ok(()) => Ok(dest),
+            Ok(()) => {
+                // The rename itself is atomic, but it must be flushed to
+                // disk before the metadata row is committed; otherwise a
+                // power loss can leave a message row pointing at no file.
+                if let Ok(dir_handle) = std::fs::File::open(dir.join("new")) {
+                    let _ = dir_handle.sync_all();
+                }
+                Ok(dest)
+            }
             Err(e) => {
                 // Best effort cleanup; the message never became visible.
                 let _ = std::fs::remove_file(&tmp);

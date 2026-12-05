@@ -419,6 +419,18 @@ where
                         }
                         None => AuthVerdicts::spf_only(transaction.spf.as_str()),
                     };
+                    if verdicts.dmarc_reject() {
+                        tracing::warn!(
+                            sender = %transaction.sender,
+                            peer = %peer.ip(),
+                            "rejecting message: DMARC policy is reject"
+                        );
+                        self.reply(
+                            "550 5.7.1 Message rejected by the sender domain's DMARC policy",
+                        )
+                        .await?;
+                        continue;
+                    }
                     let raw = decorate_message(
                         &policy.helo_domain,
                         peer,
@@ -612,9 +624,15 @@ fn decorate_message(
         sender
     };
 
+    let quarantine = if verdicts.dmarc_quarantine() {
+        "X-AnyMail-Quarantine: dmarc\r\n"
+    } else {
+        ""
+    };
     let headers = format!(
         "Received: from {client_helo} ([{}]) by {helo_domain} with ESMTP id {id} for <{first_recipient}>; {date}\r\n\
-         Authentication-Results: {helo_domain}; spf={} smtp.mailfrom={identity}; dkim={}; dmarc={}\r\n",
+         Authentication-Results: {helo_domain}; spf={} smtp.mailfrom={identity}; dkim={}; dmarc={}\r\n\
+         {quarantine}",
         peer.ip(),
         verdicts.spf,
         verdicts.dkim,

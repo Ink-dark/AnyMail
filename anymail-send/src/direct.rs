@@ -80,10 +80,60 @@ pub struct Sender {
 struct Inner {
     config: DirectConfig,
     resolver: TokioAsyncResolver,
-    dkim: Option<DkimConfig>,
-    /// Signer for raw messages, sharing the same key as `dkim`.
-    raw_dkim: Option<DkimSigner<RsaKey<Sha256>, Done>>,
+    dkim_key: Option<DkimKeyMaterial>,
     rate: Mutex<(Instant, u32)>,
+}
+
+/// Loaded DKIM key plus the fixed or per-message signing domain.
+struct DkimKeyMaterial {
+    pem: String,
+    selector: String,
+    /// `Some` when `[send.direct].dkim_domain` pins `d=`; otherwise the
+    /// signing domain is derived from each message's `From` header.
+    domain: Option<String>,
+}
+
+impl DkimKeyMaterial {
+    fn structured(&self, domain: &str) -> Result<DkimConfig, SendError> {
+        let key = DkimSigningKey::new(&self.pem, DkimSigningAlgorithm::Rsa)
+            .map_err(|e| SendError::Dkim(format!("parse dkim key: {e}")))?;
+        let headers = [
+            "From",
+            "To",
+            "Subject",
+            "Date",
+            "Message-ID",
+            "MIME-Version",
+        ]
+        .iter()
+        .map(|h| lettre::message::header::HeaderName::new_from_ascii_str(h))
+        .collect();
+        Ok(DkimConfig::new(
+            self.selector.clone(),
+            domain.to_owned(),
+            key,
+            headers,
+            DkimCanonicalization {
+                header: DkimCanonicalizationType::Relaxed,
+                body: DkimCanonicalizationType::Relaxed,
+            },
+        ))
+    }
+
+    fn raw(&self, domain: &str) -> Result<DkimSigner<RsaKey<Sha256>, Done>, SendError> {
+        let key = RsaKey::<Sha256>::from_rsa_pem(&self.pem)
+            .map_err(|e| SendError::Dkim(format!("parse dkim key: {e}")))?;
+        Ok(DkimSigner::from_key(key)
+            .domain(domain.to_owned())
+            .selector(self.selector.clone())
+            .headers(RAW_DKIM_HEADERS)
+            .header_canonicalization(Canonicalization::Relaxed)
+            .body_canonicalization(Canonicalization::Relaxed))
+    }
+
+    fn domain_for(&self, from: &str) -> String {
+        self.domain.clone().unwrap_or_else(|| domain_of(from))
+    }
 }
 
 impl Sender {
@@ -93,51 +143,22 @@ impl Sender {
         let resolver = TokioAsyncResolver::tokio_from_system_conf()
             .map_err(|e| SendError::Config(format!("DNS resolver init: {e}")))?;
 
-        let (dkim, raw_dkim) = match (&config.dkim_selector, &config.dkim_key_path) {
+        let dkim_key = match (&config.dkim_selector, &config.dkim_key_path) {
             (Some(selector), Some(path)) => {
                 let pem = std::fs::read_to_string(path)
                     .map_err(|e| SendError::Config(format!("read dkim key {path:?}: {e}")))?;
-                let key = DkimSigningKey::new(&pem, DkimSigningAlgorithm::Rsa)
+                // Fail at startup, not mid-send, when the key cannot be parsed.
+                DkimSigningKey::new(&pem, DkimSigningAlgorithm::Rsa)
                     .map_err(|e| SendError::Dkim(format!("parse dkim key: {e}")))?;
-                let domain = config
-                    .dkim_domain
-                    .clone()
-                    .unwrap_or_else(|| domain_of(&config.helo_domain));
-                let headers = [
-                    "From",
-                    "To",
-                    "Subject",
-                    "Date",
-                    "Message-ID",
-                    "MIME-Version",
-                ]
-                .iter()
-                .map(|h| lettre::message::header::HeaderName::new_from_ascii_str(h))
-                .collect();
-                let structured = DkimConfig::new(
-                    selector.clone(),
-                    domain.clone(),
-                    key,
-                    headers,
-                    DkimCanonicalization {
-                        header: DkimCanonicalizationType::Relaxed,
-                        body: DkimCanonicalizationType::Relaxed,
-                    },
-                );
-
-                // A separate signer is needed for raw submitted messages:
-                // lettre's signer only works on its typed `Message`.
-                let raw_key = RsaKey::<Sha256>::from_rsa_pem(&pem)
+                RsaKey::<Sha256>::from_rsa_pem(&pem)
                     .map_err(|e| SendError::Dkim(format!("parse dkim key: {e}")))?;
-                let raw = DkimSigner::from_key(raw_key)
-                    .domain(domain)
-                    .selector(selector.clone())
-                    .headers(RAW_DKIM_HEADERS)
-                    .header_canonicalization(Canonicalization::Relaxed)
-                    .body_canonicalization(Canonicalization::Relaxed);
-                (Some(structured), Some(raw))
+                Some(DkimKeyMaterial {
+                    pem,
+                    selector: selector.clone(),
+                    domain: config.dkim_domain.clone(),
+                })
             }
-            (None, None) => (None, None),
+            (None, None) => None,
             _ => {
                 return Err(SendError::Config(
                     "dkim_selector and dkim_key_path must be set together".into(),
@@ -155,8 +176,7 @@ impl Sender {
             inner: Arc::new(Inner {
                 config,
                 resolver,
-                dkim,
-                raw_dkim,
+                dkim_key,
                 rate: Mutex::new((Instant::now(), 0)),
             }),
         })
@@ -214,7 +234,7 @@ impl Sender {
             }
         }
 
-        let prepared = self.prepare_raw(raw)?;
+        let prepared = self.prepare_raw(raw, from)?;
         let mut by_domain: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for recipient in to {
             by_domain
@@ -251,7 +271,7 @@ impl Sender {
 
     /// Normalizes line endings, adds the headers required by RFC 5322 when
     /// the client omitted them, and applies DKIM signing.
-    fn prepare_raw(&self, raw: &[u8]) -> Result<Vec<u8>, SendError> {
+    fn prepare_raw(&self, raw: &[u8], envelope_from: &str) -> Result<Vec<u8>, SendError> {
         let normalized = normalize_crlf(raw);
         let (header_block, body) = split_headers(&normalized);
 
@@ -273,8 +293,15 @@ impl Sender {
         message.extend_from_slice(b"\r\n");
         message.extend_from_slice(body);
 
-        match &self.inner.raw_dkim {
-            Some(signer) => {
+        match &self.inner.dkim_key {
+            Some(key) => {
+                // Prefer the visible From domain for DKIM `d=` so the
+                // signature aligns with DMARC; fall back to the envelope
+                // sender when the header is missing or unparseable.
+                let from_domain =
+                    header_from_domain(&normalized).unwrap_or_else(|| domain_of(envelope_from));
+                let domain = key.domain.clone().unwrap_or(from_domain);
+                let signer = key.raw(&domain)?;
                 let signature = signer
                     .sign(&message)
                     .map_err(|e| SendError::Dkim(e.to_string()))?;
@@ -460,8 +487,10 @@ impl Sender {
             (None, None) => return Err(SendError::InvalidMail("empty body".into())),
         };
 
-        if let Some(dkim) = &self.inner.dkim {
-            message.sign(dkim);
+        if let Some(key) = &self.inner.dkim_key {
+            // `d=` follows the From domain by default so DMARC alignment is
+            // preserved across multi-domain deployments.
+            message.sign(&key.structured(&key.domain_for(&mail.from))?);
         }
         Ok((message, message_id))
     }
@@ -475,6 +504,18 @@ fn domain_of(addr: &str) -> String {
     addr.rsplit_once('@')
         .map(|(_, d)| d.to_owned())
         .unwrap_or_else(|| addr.to_owned())
+}
+
+/// Domain of the first `From:` address in a raw message.
+fn header_from_domain(raw: &[u8]) -> Option<String> {
+    let value = header_value(raw, "from")?;
+    let address = match (value.find('<'), value.rfind('>')) {
+        (Some(start), Some(end)) if end > start => &value[start + 1..end],
+        _ => value.split_whitespace().last().unwrap_or(value.as_str()),
+    };
+    let (_, domain) = address.rsplit_once('@')?;
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    (!domain.is_empty()).then_some(domain)
 }
 
 /// Converts bare-LF line endings to CRLF and guarantees a trailing CRLF.
@@ -784,7 +825,10 @@ mod tests {
         })
         .expect("sender");
         let prepared = sender
-            .prepare_raw(b"From: alice@example.com\nTo: bob@example.com\nSubject: raw\n\nbody\n")
+            .prepare_raw(
+                b"From: alice@example.com\nTo: bob@example.com\nSubject: raw\n\nbody\n",
+                "alice@example.com",
+            )
             .expect("prepare");
         let text = String::from_utf8(prepared).expect("utf8");
         assert!(text.contains("Date: "), "{text}");
@@ -823,6 +867,7 @@ mod tests {
         let prepared = sender
             .prepare_raw(
                 b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: raw\r\n\r\nbody\r\n",
+                "alice@example.com",
             )
             .expect("prepare");
         let text = String::from_utf8(prepared).expect("utf8");
@@ -835,6 +880,41 @@ mod tests {
         // The message itself is still present after the signature.
         assert!(text.contains("Subject: raw"), "{text}");
         assert!(text.ends_with("\r\nbody\r\n"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dkim_domain_defaults_to_the_from_domain() {
+        use rsa::pkcs1::EncodeRsaPrivateKey;
+        use rsa::RsaPrivateKey;
+
+        let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).expect("keygen");
+        let pem = key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).expect("pem");
+        let dir = std::env::temp_dir().join(format!("anymail-from-dkim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let key_path = dir.join("dkim.key");
+        std::fs::write(&key_path, pem.as_bytes()).expect("write key");
+
+        let sender = Sender::from_config(DirectConfig {
+            helo_domain: "mail.example.com".into(),
+            dkim_domain: None,
+            dkim_selector: Some("default".into()),
+            dkim_key_path: Some(key_path),
+            ..Default::default()
+        })
+        .expect("sender");
+
+        // Envelope sender differs from the visible From domain; `d=` must
+        // align with the From header, not with HELO or the envelope.
+        let prepared = sender
+            .prepare_raw(
+                b"From: Alice <alice@sub.example.org>\r\nTo: bob@remote.test\r\nSubject: raw\r\n\r\nbody\r\n",
+                "alice@example.com",
+            )
+            .expect("prepare");
+        let text = String::from_utf8(prepared).expect("utf8");
+        assert!(text.contains("d=sub.example.org"), "{text}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

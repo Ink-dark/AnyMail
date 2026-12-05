@@ -1,5 +1,5 @@
 /target
-Cargo.lock
+
 *.key
 *.pem
 !tests/fixtures/*.pem

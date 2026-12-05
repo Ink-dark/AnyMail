@@ -94,7 +94,9 @@ anymail --config anymail.toml accounts list
 - 只接收 `[smtp].local_domains` 中的域，**绝不转发**第三方邮件（反开放中继）。
 - 配置了 `[smtp].tls_cert` / `tls_key` 时通告并支持 `STARTTLS`（RFC 3207），握手后重置会话状态。
 - 每封信写入 `Received:` 与 `Authentication-Results: ... spf=<verdict>; dkim=<verdict>; dmarc=<verdict>` 头，
-  并将 SPF/DKIM/DMARC 判定一并存入消息元数据。
+  并将 SPF/DKIM/DMARC 判定一并存入消息元数据。DMARC 判定失败且发件域发布
+  `p=reject` 时以 `550 5.7.1` 拒收，`p=quarantine` 时投递并加 `X-AnyMail-Quarantine: dmarc`。
+  SPF 或 DKIM/DMARC 验证器初始化失败会让 `serve` 拒绝启动，而不是降级为 `unknown`。
 - 灰名单：首次出现的 `(IP, MAIL FROM, RCPT TO)` 返回 `450`，超过 `greylist_window_secs` 后放行。
 - 超过 `[smtp].max_message_size` 的消息以 `552` 拒收。
 - 超过 `[store].attachment_threshold`（默认 2MB）的附件转存到 `local` 目录或 OSS，元数据中保留引用。
@@ -105,8 +107,9 @@ anymail --config anymail.toml accounts list
 `[submission]`（默认 `:587`）只服务已认证用户：`AUTH PLAIN` / `AUTH LOGIN` 校验
 `accounts` 表中的 Argon2 哈希，`MAIL FROM` 必须与登录地址一致（防伪造），随后
 `DATA` 的原始报文（剥除 `Bcc:` 头后保留客户端 MIME 与签名）直接进入发信队列（`enqueue_raw`）。
-直连后端会为原始报文补 `Date`/`Message-ID` 并按需追加 DKIM 签名；DirectMail 后端
-无法透传附件（API 限制），会解析出 subject/text/html 后发送。
+直连后端会为原始报文补 `Date`/`Message-ID` 并按需追加 DKIM 签名（`d=` 默认取
+`From` 头域名，未配置 `dkim_domain` 时也能保持 DMARC 对齐）。DirectMail 后端无法透传
+附件（API 限制），遇到带附件的报文会返回不可重试错误并走退信，而不是静默丢弃附件。
 
 `[imap]`（默认 `:143`，可选 `imaps_listen = ":993"`）提供 IMAP4rev1 子集：
 
@@ -124,8 +127,10 @@ UID 使用 SQLite 消息 id，`UIDVALIDITY` 固定为 1；文件夹以 `<address
 
 ## 发信队列
 
-发信失败按指数退避重试（`base * 2^(n-1)`，上限 `backoff_max_secs`），达到 `max_attempts`
-或遇到不可重试错误（地址非法、DKIM 错误、配置错误、DirectMail 永久拒绝）即标记为 `dead`。
+入队时按收件人拆分为独立队列项，任一地址永久失败只影响自己，不会让已投递的收件人
+在重试时收到重复邮件。发信失败按指数退避重试（`base * 2^(n-1)`，上限 `backoff_max_secs`），
+达到 `max_attempts` 或遇到不可重试错误（地址非法、DKIM 错误、配置错误、带附件的
+DirectMail 报错、DirectMail 永久拒绝）即标记为 `dead`。
 死信会向原信封发件人投递 `multipart/report` 退信（DSN）；空发件人、`MAILER-DAEMON`/`postmaster`
 以及自身退信不会再次触发，避免循环。队列状态持久化在 `[store].db_path` 的 `outbound_queue` 表中。
 

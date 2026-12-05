@@ -114,7 +114,9 @@ impl Database {
     fn from_connection(conn: Connection) -> StoreResult<Self> {
         // WAL keeps readers (exports, dashboards) from blocking the writer.
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // FULL fsyncs the WAL on every commit. A mail server must not lose
+        // metadata for mail it already acknowledged with 250.
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.busy_timeout(Duration::from_secs(5))?;
         let db = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -692,17 +694,42 @@ fn row_to_message(row: &Row<'_>) -> rusqlite::Result<StoreResult<StoredMessage>>
 }
 
 impl OutboundQueue for Database {
+    /// Enqueues one row per recipient.
+    ///
+    /// Splitting here is what makes delivery idempotent across recipients: a
+    /// failure for one address can only retry that address, so recipients
+    /// already delivered by an earlier attempt are never sent the message
+    /// twice.
     async fn enqueue(&self, mail: Mail) -> Result<i64, QueueError> {
-        self.enqueue_payload(QueuePayload::Mail(mail)).await
+        if mail.to.is_empty() {
+            return Err(QueueError::Storage("no recipients".into()));
+        }
+        let mut first = None;
+        for recipient in mail.to.clone() {
+            let mut single = mail.clone();
+            single.to = vec![recipient];
+            let id = self.enqueue_payload(QueuePayload::Mail(single)).await?;
+            first.get_or_insert(id);
+        }
+        Ok(first.unwrap_or_default())
     }
 
     async fn enqueue_raw(&self, from: &str, to: &[String], data: &[u8]) -> Result<i64, QueueError> {
-        self.enqueue_payload(QueuePayload::Raw {
-            from: from.to_owned(),
-            to: to.to_vec(),
-            data: data.to_vec(),
-        })
-        .await
+        if to.is_empty() {
+            return Err(QueueError::Storage("no recipients".into()));
+        }
+        let mut first = None;
+        for recipient in to {
+            let id = self
+                .enqueue_payload(QueuePayload::Raw {
+                    from: from.to_owned(),
+                    to: vec![recipient.clone()],
+                    data: data.to_vec(),
+                })
+                .await?;
+            first.get_or_insert(id);
+        }
+        Ok(first.unwrap_or_default())
     }
 
     async fn claim_due(&self, limit: usize) -> Result<Vec<QueueItem>, QueueError> {
@@ -1045,6 +1072,50 @@ mod tests {
             }
             other => panic!("expected raw payload, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn multi_recipient_messages_are_split_per_recipient() {
+        let db = db();
+        let raw = b"From: you@example.com\r\n\r\nhello\r\n";
+        db.enqueue_raw(
+            "you@example.com",
+            &["a@remote.org".into(), "b@remote.org".into()],
+            raw,
+        )
+        .await
+        .unwrap();
+        db.enqueue(Mail {
+            from: "you@example.com".into(),
+            from_alias: None,
+            to: vec!["c@remote.org".into(), "d@remote.org".into()],
+            subject: "hi".into(),
+            text: Some("body".into()),
+            html: None,
+        })
+        .await
+        .unwrap();
+
+        // Four independent rows, each with a single recipient.
+        let claimed = db.claim_due(10).await.unwrap();
+        assert_eq!(claimed.len(), 4);
+        let mut recipients: Vec<String> = claimed
+            .iter()
+            .flat_map(|item| item.payload.recipients().to_vec())
+            .collect();
+        recipients.sort();
+        assert_eq!(
+            recipients,
+            vec![
+                "a@remote.org".to_string(),
+                "b@remote.org".to_string(),
+                "c@remote.org".to_string(),
+                "d@remote.org".to_string(),
+            ]
+        );
+        assert!(claimed
+            .iter()
+            .all(|item| item.payload.recipients().len() == 1));
     }
 
     #[test]

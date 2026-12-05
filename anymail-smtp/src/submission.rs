@@ -566,11 +566,16 @@ enum AuthOutcome {
 /// Removes every `Bcc:` header field (including folded continuations) from a
 /// raw message. The envelope recipients are unaffected.
 pub(crate) fn strip_bcc_headers(data: &[u8]) -> Vec<u8> {
-    let Some(pos) = find_header_end(data) else {
+    let Some((pos, _)) = find_header_end(data) else {
         return data.to_vec();
     };
     let header_block = &data[..pos];
     let tail = &data[pos..];
+    let eol: &[u8] = if header_block.windows(2).any(|window| window == b"\r\n") {
+        b"\r\n"
+    } else {
+        b"\n"
+    };
 
     let mut kept: Vec<&[u8]> = Vec::new();
     let mut skipping = false;
@@ -593,7 +598,7 @@ pub(crate) fn strip_bcc_headers(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
     for (index, line) in kept.iter().enumerate() {
         if index > 0 {
-            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(eol);
         }
         out.extend_from_slice(line);
     }
@@ -601,9 +606,20 @@ pub(crate) fn strip_bcc_headers(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Index of the blank line that terminates the header block.
-fn find_header_end(data: &[u8]) -> Option<usize> {
-    data.windows(4).position(|window| window == b"\r\n\r\n")
+/// Position and length of the blank line that terminates the header block.
+///
+/// Accepts both CRLF (RFC 5322) and bare-LF messages so Bcc stripping also
+/// works on client submissions that use LF line endings.
+fn find_header_end(data: &[u8]) -> Option<(usize, usize)> {
+    if let Some(index) = data.windows(4).position(|window| window == b"\r\n\r\n") {
+        return Some((index, 4));
+    }
+    if let Some(index) = data.windows(2).position(|window| window == b"\n\n") {
+        return Some((index, 2));
+    }
+    data.windows(2)
+        .position(|window| window == b"\r\r")
+        .map(|index| (index, 2))
 }
 
 /// Whether TLS is available for this session.
@@ -1000,6 +1016,16 @@ mod tests {
         assert!(!text.contains("hidden@remote.org"));
         assert!(text.contains("To: bob@remote.org\r\n"));
         assert!(text.contains("Subject: hello\r\n\r\nbody\r\n"));
+    }
+
+    #[test]
+    fn bcc_header_is_stripped_from_lf_only_message() {
+        let raw = "From: alice@example.com\nTo: bob@remote.org\nBcc: hidden@remote.org\n\nbody\n";
+        let stripped = strip_bcc_headers(raw.as_bytes());
+        let text = String::from_utf8(stripped).unwrap();
+        assert!(!text.to_ascii_lowercase().contains("bcc:"));
+        assert!(!text.contains("hidden@remote.org"));
+        assert!(text.contains("To: bob@remote.org\n\nbody\n"));
     }
 
     #[test]

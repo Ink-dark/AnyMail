@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use anymail_core::queue::OutboundQueue;
@@ -60,13 +61,12 @@ pub async fn run(config_path: &Path) -> Result<()> {
     ));
     let throttle = Arc::new(LoginThrottle::from_config(&config.security));
 
-    let spf = match SpfEvaluator::new() {
-        Ok(evaluator) => Some(Arc::new(evaluator)),
-        Err(err) => {
-            tracing::warn!(error = %err, "SPF evaluation disabled; Authentication-Results will say spf=unknown");
-            None
-        }
-    };
+    // Authentication failures must be fatal, not silently downgraded: an
+    // unauthenticated inbox is worse than an unavailable service.
+    let spf =
+        Some(Arc::new(SpfEvaluator::new().map_err(|err| {
+            anyhow::anyhow!("initialising SPF evaluator: {err}")
+        })?));
 
     let tls = match (&config.smtp.tls_cert, &config.smtp.tls_key) {
         (Some(cert), Some(key)) => Some(
@@ -91,13 +91,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
         );
     }
 
-    let auth = match InboundAuth::new() {
-        Ok(auth) => Some(Arc::new(auth)),
-        Err(err) => {
-            tracing::warn!(error = %err, "DKIM/DMARC verification disabled");
-            None
-        }
-    };
+    let auth = Some(Arc::new(InboundAuth::new().map_err(|err| {
+        anyhow::anyhow!("initialising DKIM/DMARC verifier: {err}")
+    })?));
 
     let policy = Arc::new(ReceivePolicy::new(
         config.smtp.clone(),
@@ -205,26 +201,67 @@ pub async fn run(config_path: &Path) -> Result<()> {
     let imap_task = tokio::spawn(imap.run(wait_stop(stop_rx.clone())));
     let imaps_task = imaps.map(|server| tokio::spawn(server.run(wait_stop(stop_rx.clone()))));
 
+    // Greylist rows are only useful for a few days; purge them periodically
+    // so the table (and every RCPT lookup) does not grow without bound.
+    let purge_db = Arc::clone(&db);
+    let purge_stop = stop_rx.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(3600));
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    match purge_db.purge_greylist(Duration::from_secs(7 * 24 * 3600)) {
+                        Ok(removed) if removed > 0 => {
+                            tracing::info!(removed, "purged expired greylist entries");
+                        }
+                        Ok(_) => {}
+                        Err(err) => tracing::warn!(error = %err, "greylist purge failed"),
+                    }
+                }
+                _ = wait_stop(purge_stop.clone()) => break,
+            }
+        }
+    });
+
     tokio::signal::ctrl_c()
         .await
         .context("waiting for shutdown signal")?;
     tracing::info!("shutdown requested");
     let _ = stop_tx.send(true);
 
-    let (http_result, _, _, _, _) = tokio::join!(
+    let (http_result, worker_result, smtp_result, submission_result, imap_result) = tokio::join!(
         http_task,
         worker_task,
         smtp_task,
         submission_task,
         imap_task
     );
-    if let Some(task) = imaps_task {
-        let _ = task.await;
+    match http_result {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::error!(task = "metrics", error = %err, "task stopped with an error")
+        }
+        Err(err) => {
+            tracing::error!(task = "metrics", error = %err, "task panicked or was cancelled")
+        }
     }
-    if let Ok(Err(err)) = http_result {
-        tracing::error!(error = %err, "metrics server stopped with an error");
+    log_join("queue worker", worker_result);
+    log_join("smtp", smtp_result);
+    log_join("submission", submission_result);
+    log_join("imap", imap_result);
+    if let Some(task) = imaps_task {
+        log_join("imaps", task.await);
     }
     Ok(())
+}
+
+/// Surfaces a listener/worker that panicked or was cancelled instead of
+/// silently dropping its join result.
+fn log_join<T>(name: &str, result: Result<T, tokio::task::JoinError>) {
+    if let Err(err) = result {
+        tracing::error!(task = name, error = %err, "task panicked or was cancelled");
+    }
 }
 
 /// Resolves once the shutdown flag is set (or the sender is dropped).

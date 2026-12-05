@@ -6,6 +6,7 @@
 //! metadata.
 
 use mail_auth::dmarc::verify::DmarcParameters;
+use mail_auth::dmarc::Policy;
 use mail_auth::{
     AuthenticatedMessage, DkimOutput, DkimResult, DmarcOutput, DmarcResult, MessageAuthenticator,
     SpfOutput, SpfResult,
@@ -17,6 +18,8 @@ pub struct AuthVerdicts {
     pub spf: String,
     pub dkim: String,
     pub dmarc: String,
+    /// DMARC policy (`reject`, `quarantine`) when the domain publishes one.
+    pub dmarc_policy: Option<String>,
 }
 
 impl AuthVerdicts {
@@ -26,7 +29,19 @@ impl AuthVerdicts {
             spf: spf.into(),
             dkim: "none".into(),
             dmarc: "none".into(),
+            dmarc_policy: None,
         }
+    }
+
+    /// Whether this message must be refused under the sender's DMARC policy.
+    pub fn dmarc_reject(&self) -> bool {
+        self.dmarc.eq_ignore_ascii_case("fail") && self.dmarc_policy.as_deref() == Some("reject")
+    }
+
+    /// Whether this message should be delivered flagged as suspicious.
+    pub fn dmarc_quarantine(&self) -> bool {
+        self.dmarc.eq_ignore_ascii_case("fail")
+            && self.dmarc_policy.as_deref() == Some("quarantine")
     }
 }
 
@@ -75,10 +90,17 @@ impl InboundAuth {
             ))
             .await;
 
+        let dmarc_policy = match dmarc_output.policy() {
+            Policy::Reject => Some("reject".to_owned()),
+            Policy::Quarantine => Some("quarantine".to_owned()),
+            Policy::None | Policy::Unspecified => None,
+        };
+
         AuthVerdicts {
             spf: spf.to_owned(),
             dkim,
             dmarc: summarize_dmarc(&dmarc_output),
+            dmarc_policy,
         }
     }
 }
@@ -161,6 +183,25 @@ mod tests {
         assert_eq!(verdicts.spf, "pass");
         assert_eq!(verdicts.dkim, "none");
         assert_eq!(verdicts.dmarc, "none");
+        assert!(verdicts.dmarc_policy.is_none());
+        assert!(!verdicts.dmarc_reject());
+    }
+
+    #[test]
+    fn dmarc_fail_is_enforced_only_for_the_published_policy() {
+        let mut verdicts = AuthVerdicts::spf_only("fail");
+        verdicts.dmarc = "fail".into();
+        verdicts.dmarc_policy = Some("reject".into());
+        assert!(verdicts.dmarc_reject());
+
+        verdicts.dmarc_policy = Some("quarantine".into());
+        assert!(!verdicts.dmarc_reject());
+        assert!(verdicts.dmarc_quarantine());
+
+        // A passing DMARC result is never rejected.
+        verdicts.dmarc = "pass".into();
+        verdicts.dmarc_policy = Some("reject".into());
+        assert!(!verdicts.dmarc_reject());
     }
 
     #[test]

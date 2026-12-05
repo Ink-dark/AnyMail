@@ -116,22 +116,63 @@ impl Sender {
         to: &[String],
         raw: &[u8],
     ) -> Result<Receipt, SendError> {
-        let message = mail_parser::MessageParser::default()
-            .parse(raw)
-            .ok_or_else(|| SendError::InvalidMail("unparseable submitted message".into()))?;
-        let mail = Mail {
-            from: from.to_owned(),
-            from_alias: None,
-            to: to.to_vec(),
-            subject: message.subject().unwrap_or_default().to_owned(),
-            text: message
-                .body_text(0)
-                .map(|body| body.into_owned())
-                .or_else(|| Some(String::new())),
-            html: message.body_html(0).map(|body| body.into_owned()),
-        };
+        let mail = parse_raw_message(from, to, raw)?;
         self.send(&mail).await
     }
+}
+
+/// Converts a submitted RFC 5322 message into the fields the DirectMail API
+/// accepts.
+///
+/// The API has no attachment support, so messages carrying attachments are
+/// rejected loudly instead of being delivered with the attachments silently
+/// removed.
+/// Rough visible-text extraction used to recognise body-less HTML such as
+/// `<html><body></body></html>` synthesised by the parser.
+fn visible_html_text(html: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for ch in html.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+    }
+    out.trim().to_owned()
+}
+
+fn parse_raw_message(from: &str, to: &[String], raw: &[u8]) -> Result<Mail, SendError> {
+    let message = mail_parser::MessageParser::default()
+        .parse(raw)
+        .ok_or_else(|| SendError::InvalidMail("unparseable submitted message".into()))?;
+    if message.attachments().next().is_some() {
+        return Err(SendError::InvalidMail(
+            "the DirectMail backend cannot relay attachments; use the direct backend".into(),
+        ));
+    }
+    let text = message
+        .body_text(0)
+        .map(|body| body.into_owned())
+        .filter(|body| !body.trim().is_empty());
+    let html = message
+        .body_html(0)
+        .map(|body| body.into_owned())
+        .filter(|body| !visible_html_text(body).is_empty());
+    if text.is_none() && html.is_none() {
+        return Err(SendError::InvalidMail(
+            "submitted message has no text or HTML body".into(),
+        ));
+    }
+    Ok(Mail {
+        from: from.to_owned(),
+        from_alias: None,
+        to: to.to_vec(),
+        subject: message.subject().unwrap_or_default().to_owned(),
+        text,
+        html,
+    })
 }
 
 #[cfg(test)]
@@ -159,6 +200,43 @@ mod tests {
             Ok(_) => panic!("sender construction must fail without credentials"),
             Err(err) => assert!(matches!(err, SendError::Config(_))),
         }
+    }
+
+    #[test]
+    fn raw_message_with_attachment_is_rejected_not_stripped() {
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@remote.org\r\n",
+            "Subject: files\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"B\"\r\n",
+            "\r\n",
+            "--B\r\n",
+            "Content-Type: text/plain\r\n",
+            "\r\n",
+            "see attachment\r\n",
+            "--B\r\n",
+            "Content-Type: text/plain; name=\"a.txt\"\r\n",
+            "Content-Disposition: attachment; filename=\"a.txt\"\r\n",
+            "\r\n",
+            "data\r\n",
+            "--B--\r\n",
+        );
+        let err = parse_raw_message(
+            "alice@example.com",
+            &["bob@remote.org".into()],
+            raw.as_bytes(),
+        )
+        .expect_err("attachments must be rejected");
+        assert!(err.to_string().contains("attachment"), "{err}");
+    }
+
+    #[test]
+    fn raw_message_without_body_is_rejected() {
+        let raw = b"From: alice@example.com\r\nTo: bob@remote.org\r\n\r\n";
+        let err = parse_raw_message("alice@example.com", &["bob@remote.org".into()], raw)
+            .expect_err("empty body must be rejected");
+        assert!(err.to_string().contains("no text or HTML"), "{err}");
     }
 
     #[tokio::test]
