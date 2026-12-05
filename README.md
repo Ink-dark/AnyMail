@@ -1,6 +1,6 @@
 # AnyMail
 
-一个自托管的邮件服务：收信（SMTP/STARTTLS/SPF/反开放中继）与发信（**编译期二选一**：直连 MX 或阿里云 DirectMail）共用一套存储与编排层。
+一个自托管的邮件服务：收信（SMTP/STARTTLS/SPF/反开放中继）、认证提交（submission）与 IMAP 访问，配合发信（**编译期二选一**：直连 MX 或阿里云 DirectMail）共用一套存储与编排层。
 
 - 需求文档：[docs/AnyMail_PRD.md](docs/AnyMail_PRD.md)
 
@@ -8,7 +8,9 @@
 
 ```
 外部 → :25 → anymail-smtp（RFC 5321 状态机 / STARTTLS / SPF / 灰名单）
-                     │ 落盘
+客户端 → :587 → anymail-smtp submission（AUTH PLAIN/LOGIN → 原始报文入队）
+客户端 → :143/:993 → anymail-imap（IMAP4rev1 子集）
+                     │ 落盘 / 读信
                      ▼
              anymail-store（Maildir + SQLite 元数据 + 附件转存）
                      ▲
@@ -26,7 +28,8 @@
 | `aliyun-dm` | DirectMail 安全封装（`DmClient` / `DmError`） |
 | `anymail-send` | 发信后端，`feature` 门控 + `compile_error!` 互斥断言，统一 `Sender::send(&Mail)` |
 | `anymail-store` | Maildir、SQLite 元数据、附件转存（本地 / OSS） |
-| `anymail-smtp` | 收信服务端：EHLO/MAIL/RCPT/DATA、STARTTLS、SPF、灰名单、反开放中继 |
+| `anymail-smtp` | 收信服务端：EHLO/MAIL/RCPT/DATA、STARTTLS、SPF、灰名单、反开放中继；以及认证提交端口（RFC 6409） |
+| `anymail-imap` | IMAP4rev1 子集：LOGIN/AUTHENTICATE、SELECT、FETCH/SEARCH/STORE、COPY/APPEND/EXPUNGE、文件夹管理 |
 | `anymail-core` | 配置模型、指数退避策略、发信队列 worker |
 | `anymail` | 最终二进制与 CLI |
 
@@ -95,6 +98,26 @@ anymail --config anymail.toml accounts list
 - 超过 `[smtp].max_message_size` 的消息以 `552` 拒收。
 - 超过 `[store].attachment_threshold`（默认 2MB）的附件转存到 `local` 目录或 OSS，元数据中保留引用。
 
+## 提交与 IMAP
+
+`[submission]`（默认 `:587`）只服务已认证用户：`AUTH PLAIN` / `AUTH LOGIN` 校验
+`accounts` 表中的 Argon2 哈希，`MAIL FROM` 必须与登录地址一致（防伪造），随后
+`DATA` 的原始报文（保留客户端 MIME 与签名）直接进入发信队列（`enqueue_raw`）。
+直连后端会为原始报文补 `Date`/`Message-ID` 并按需追加 DKIM 签名；DirectMail 后端
+无法透传附件（API 限制），会解析出 subject/text/html 后发送。
+
+`[imap]`（默认 `:143`，可选 `imaps_listen = ":993"`）提供 IMAP4rev1 子集：
+
+- 认证：`LOGIN` / `AUTHENTICATE PLAIN|LOGIN`，与 submission 共用账号。
+- 邮箱：`LIST`/`LSUB`、`CREATE`/`DELETE`/`RENAME`、`STATUS`、`SELECT`/`EXAMINE`。
+- 读信：`FETCH`/`UID FETCH`（FLAGS、UID、RFC822.SIZE、INTERNALDATE、ENVELOPE、
+  `BODY[...]`/`BODY.PEEK[...]`/`RFC822*`、`HEADER.FIELDS`）、`SEARCH`/`UID SEARCH`。
+- 管理：`STORE`/`UID STORE`、`COPY`/`UID COPY`、`APPEND`、`CHECK`、`CLOSE`、`EXPUNGE`。
+
+UID 使用 SQLite 消息 id，`UIDVALIDITY` 固定为 1；文件夹以 `<address>/<folder>` 存储，
+落盘为 Maildir++ 目录。与 submission 一样，未配置 TLS 时默认拒绝明文认证
+（`allow_plaintext_auth` 仅供本地测试）。
+
 ## 发信队列
 
 发信失败按指数退避重试（`base * 2^(n-1)`，上限 `backoff_max_secs`），达到 `max_attempts`
@@ -116,8 +139,9 @@ cargo test --workspace --no-default-features --features backend-directmail
 ```
 
 覆盖点包括：SMTP 状态机（EHLO/MAIL/RCPT/DATA 顺序、点转义、超长消息、灰名单、反中继）、
-STARTTLS 升级路径、SPF 判定（用桩解析器）、Maildir 原子落盘、附件转存与签名、
-队列认领/重试/退信、配置校验与后端 feature 一致性。
+STARTTLS 升级路径、SPF 判定（用桩解析器）、submission 认证/发件人校验/原始报文入队、
+IMAP 登录与 SELECT/FETCH/SEARCH/STORE/APPEND/COPY/EXPUNGE、Maildir 原子落盘、
+附件转存与签名、队列认领/重试/退信、配置校验与后端 feature 一致性。
 
 `anymail/tests/full_flow.rs` 另有端到端测试：真实 TCP 收信 → Maildir/SQLite/附件转存 →
 出站入队 → 队列投递，真实证书的 STARTTLS 握手，队列「重试 → 退信」状态机，

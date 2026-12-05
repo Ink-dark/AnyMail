@@ -6,8 +6,10 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use anymail_core::queue::OutboundQueue;
 use anymail_core::{build_sender, AnyMailConfig, QueueWorker};
+use anymail_imap::{ImapContext, ImapOptions, ImapServer};
 use anymail_smtp::server::{tls_acceptor, SmtpServer};
 use anymail_smtp::session::{SessionConfig, SessionContext};
+use anymail_smtp::submission::{SubmissionConfig, SubmissionContext, SubmissionServer};
 use anymail_smtp::{MailHandler, ReceivePolicy, SpfEvaluator};
 use anymail_store::{build_attachment_store, Database, MaildirWriter};
 use axum::extract::State;
@@ -46,6 +48,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
     std::fs::create_dir_all(&config.store.maildir)
         .with_context(|| format!("creating maildir {}", config.store.maildir.display()))?;
 
+    // The writer is stateless aside from its root, so one instance can be
+    // shared with IMAP while the receiving handler gets its own.
+    let imap_maildir = Arc::new(MaildirWriter::new(&config.store.maildir));
     let handler = Arc::new(MailHandler::new(
         Arc::clone(&db),
         MaildirWriter::new(&config.store.maildir),
@@ -94,10 +99,66 @@ pub async fn run(config_path: &Path) -> Result<()> {
     ));
     let metrics = Metrics::new().context("initialising metrics")?;
 
-    let smtp = SmtpServer::bind(&config.server.listen, session_ctx, tls)
+    let submission_ctx = Arc::new(SubmissionContext {
+        config: SubmissionConfig {
+            max_message_size: config.submission.max_message_size as usize,
+            allow_plaintext_auth: config.submission.allow_plaintext_auth,
+        },
+        db: Arc::clone(&db),
+        helo_domain: config.server.helo_domain.clone(),
+        tls_offered: tls.is_some(),
+    });
+    let imap_ctx = Arc::new(ImapContext {
+        options: ImapOptions {
+            max_append_size: config.imap.max_append_size as usize,
+            allow_plaintext_auth: config.imap.allow_plaintext_auth,
+            tls_offered: tls.is_some(),
+            helo_domain: config.server.helo_domain.clone(),
+        },
+        db: Arc::clone(&db),
+        maildir: imap_maildir,
+    });
+    if tls.is_none() {
+        tracing::warn!(
+            "no TLS certificate configured: submission and IMAP only work if \
+             allow_plaintext_auth is enabled (not recommended)"
+        );
+    }
+
+    let smtp = SmtpServer::bind(&config.server.listen, session_ctx, tls.clone())
         .await
         .with_context(|| format!("binding SMTP listener on {}", config.server.listen))?;
     tracing::info!(addr = %smtp.local_addr()?, "SMTP receiver listening");
+
+    let submission = SubmissionServer::bind(&config.submission.listen, submission_ctx, tls.clone())
+        .await
+        .with_context(|| {
+            format!(
+                "binding submission listener on {}",
+                config.submission.listen
+            )
+        })?;
+    tracing::info!(addr = %submission.local_addr()?, "submission listener listening");
+
+    let imap = ImapServer::bind(&config.imap.listen, Arc::clone(&imap_ctx), tls.clone())
+        .await
+        .with_context(|| format!("binding IMAP listener on {}", config.imap.listen))?;
+    tracing::info!(addr = %imap.local_addr()?, "IMAP listener listening");
+
+    let imaps = match (&config.imap.imaps_listen, &tls) {
+        (Some(addr), Some(acceptor)) => {
+            let server = ImapServer::bind_implicit(addr, Arc::clone(&imap_ctx), acceptor.clone())
+                .await
+                .with_context(|| format!("binding IMAPS listener on {addr}"))?;
+            tracing::info!(addr = %server.local_addr()?, "IMAPS listener listening");
+            Some(server)
+        }
+        (Some(addr), None) => {
+            tracing::warn!(addr = %addr, "[imap].imaps_listen ignored without TLS");
+            None
+        }
+        _ => None,
+    };
 
     let (stop_tx, stop_rx) = watch::channel(false);
 
@@ -117,13 +178,26 @@ pub async fn run(config_path: &Path) -> Result<()> {
         async move { worker.run_until(worker_stop).await }
     });
     let smtp_task = tokio::spawn(smtp.run(wait_stop(stop_rx.clone())));
+    let submission_task = tokio::spawn(submission.run(wait_stop(stop_rx.clone())));
+    let imap_task = tokio::spawn(imap.run(wait_stop(stop_rx.clone())));
+    let imaps_task = imaps.map(|server| tokio::spawn(server.run(wait_stop(stop_rx.clone()))));
+
     tokio::signal::ctrl_c()
         .await
         .context("waiting for shutdown signal")?;
     tracing::info!("shutdown requested");
     let _ = stop_tx.send(true);
 
-    let (http_result, _, _) = tokio::join!(http_task, worker_task, smtp_task);
+    let (http_result, _, _, _, _) = tokio::join!(
+        http_task,
+        worker_task,
+        smtp_task,
+        submission_task,
+        imap_task
+    );
+    if let Some(task) = imaps_task {
+        let _ = task.await;
+    }
     if let Ok(Err(err)) = http_result {
         tracing::error!(error = %err, "metrics server stopped with an error");
     }

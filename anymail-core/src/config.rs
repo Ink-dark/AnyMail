@@ -14,6 +14,8 @@ pub struct AnyMailConfig {
     pub server: ServerConfig,
     pub send: SendConfig,
     pub smtp: SmtpConfig,
+    pub submission: SubmissionConfig,
+    pub imap: ImapConfig,
     pub store: StoreConfig,
     pub queue: QueueConfig,
     pub metrics: MetricsConfig,
@@ -92,6 +94,30 @@ impl AnyMailConfig {
                 "invalid [metrics].listen {:?}",
                 self.metrics.listen
             )));
+        }
+        if self
+            .submission
+            .listen
+            .parse::<std::net::SocketAddr>()
+            .is_err()
+        {
+            return Err(ConfigError::Semantic(format!(
+                "invalid [submission].listen {:?}",
+                self.submission.listen
+            )));
+        }
+        if self.imap.listen.parse::<std::net::SocketAddr>().is_err() {
+            return Err(ConfigError::Semantic(format!(
+                "invalid [imap].listen {:?}",
+                self.imap.listen
+            )));
+        }
+        if let Some(imaps) = &self.imap.imaps_listen {
+            if imaps.parse::<std::net::SocketAddr>().is_err() {
+                return Err(ConfigError::Semantic(format!(
+                    "invalid [imap].imaps_listen {imaps:?}"
+                )));
+            }
         }
         if self.queue.max_attempts == 0 {
             return Err(ConfigError::Semantic(
@@ -265,6 +291,53 @@ impl SmtpConfig {
     /// Whether both TLS files are configured (STARTTLS is only advertised then).
     pub fn tls_enabled(&self) -> bool {
         self.tls_cert.is_some() && self.tls_key.is_some()
+    }
+}
+
+/// `[submission]` — authenticated mail submission (RFC 6409).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SubmissionConfig {
+    /// Address the submission listener binds, e.g. `0.0.0.0:587`.
+    pub listen: String,
+    /// Maximum accepted message size in bytes.
+    pub max_message_size: u32,
+    /// Whether AUTH is allowed before STARTTLS. Keep `false` in production.
+    pub allow_plaintext_auth: bool,
+}
+
+impl Default for SubmissionConfig {
+    fn default() -> Self {
+        Self {
+            listen: "0.0.0.0:587".into(),
+            max_message_size: 25 * 1024 * 1024,
+            allow_plaintext_auth: false,
+        }
+    }
+}
+
+/// `[imap]` — IMAP4rev1 mail access.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ImapConfig {
+    /// IMAP listener with STARTTLS, e.g. `0.0.0.0:143`.
+    pub listen: String,
+    /// Optional implicit-TLS listener, e.g. `0.0.0.0:993`.
+    pub imaps_listen: Option<String>,
+    /// Whether LOGIN/AUTHENTICATE are allowed without TLS.
+    pub allow_plaintext_auth: bool,
+    /// Maximum size accepted by `APPEND`.
+    pub max_append_size: u32,
+}
+
+impl Default for ImapConfig {
+    fn default() -> Self {
+        Self {
+            listen: "0.0.0.0:143".into(),
+            imaps_listen: None,
+            allow_plaintext_auth: false,
+            max_append_size: 25 * 1024 * 1024,
+        }
     }
 }
 

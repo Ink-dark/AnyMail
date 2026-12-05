@@ -16,12 +16,14 @@ backend-direct = [
     "anymail-send/backend-direct",
     "anymail-store/backend-direct",
     "anymail-smtp/backend-direct",
+    "anymail-imap/backend-direct",
 ]
 backend-directmail = [
     "anymail-core/backend-directmail",
     "anymail-send/backend-directmail",
     "anymail-store/backend-directmail",
     "anymail-smtp/backend-directmail",
+    "anymail-imap/backend-directmail",
 ]
 
 [[bin]]
@@ -32,6 +34,7 @@ path = "src/main.rs"
 anymail-core = { workspace = true, default-features = false }
 anymail-send = { workspace = true, default-features = false }
 anymail-smtp = { workspace = true, default-features = false }
+anymail-imap = { workspace = true, default-features = false }
 anymail-store = { workspace = true, default-features = false }
 tokio = { workspace = true }
 clap = { workspace = true }

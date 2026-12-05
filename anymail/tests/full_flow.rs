@@ -17,13 +17,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anymail_core::config::{QueueConfig, SmtpConfig, StoreConfig};
-use anymail_core::queue::{MailTransport, OutboundQueue, QueueStats, QueueWorker};
+use anymail_core::queue::{MailTransport, OutboundQueue, QueuePayload, QueueStats, QueueWorker};
 use anymail_core::{Mail, Receipt};
+use anymail_imap::{ImapContext, ImapOptions, ImapServer};
 use anymail_send::SendError;
 use anymail_smtp::server::{tls_acceptor, SmtpServer};
 use anymail_smtp::session::{SessionConfig, SessionContext};
+use anymail_smtp::submission::{SubmissionConfig, SubmissionContext, SubmissionServer};
 use anymail_smtp::{MailHandler, ReceivePolicy};
-use anymail_store::{build_attachment_store, Database, MaildirWriter};
+use anymail_store::{build_attachment_store, Database, MaildirWriter, ReceivedMessage};
 use base64::Engine as _;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
@@ -220,7 +222,7 @@ async fn stop_server(tx: oneshot::Sender<()>, task: tokio::task::JoinHandle<()>)
 struct RecordingTransport {
     fail_retryable: bool,
     attempts: AtomicU32,
-    delivered: Mutex<Vec<Mail>>,
+    delivered: Mutex<Vec<QueuePayload>>,
 }
 
 impl RecordingTransport {
@@ -254,12 +256,12 @@ fn retryable_error() -> SendError {
 }
 
 impl MailTransport for RecordingTransport {
-    async fn deliver(&self, mail: &Mail) -> Result<Receipt, SendError> {
+    async fn deliver(&self, payload: &QueuePayload) -> Result<Receipt, SendError> {
         self.attempts.fetch_add(1, Ordering::Relaxed);
         if self.fail_retryable {
             return Err(retryable_error());
         }
-        self.delivered.lock().unwrap().push(mail.clone());
+        self.delivered.lock().unwrap().push(payload.clone());
         Ok(Receipt {
             backend: "test",
             ..Receipt::default()
@@ -345,9 +347,14 @@ async fn inbound_message_is_stored_and_outbound_queue_delivers() {
 
     let delivered = transport.delivered.lock().unwrap();
     assert_eq!(delivered.len(), 1);
-    assert_eq!(delivered[0].subject, "outbound");
-    assert_eq!(delivered[0].to, vec!["them@remote.org".to_string()]);
-    assert_eq!(delivered[0].text.as_deref(), Some("hello from the queue"));
+    match &delivered[0] {
+        QueuePayload::Mail(mail) => {
+            assert_eq!(mail.subject, "outbound");
+            assert_eq!(mail.to, vec!["them@remote.org".to_string()]);
+            assert_eq!(mail.text.as_deref(), Some("hello from the queue"));
+        }
+        other => panic!("expected mail payload, got {other:?}"),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +463,224 @@ async fn starttls_upgrade_accepts_mail() {
     let messages = db.list_mailbox("alice@example.com", 10).unwrap();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].subject, "Secure");
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Submission: authenticated raw message → queue → transport
+// ---------------------------------------------------------------------------
+
+fn add_account(db: &Database, address: &str, password: &str) {
+    use argon2::password_hash::SaltString;
+    use argon2::{Argon2, PasswordHasher};
+
+    let salt = SaltString::from_b64("ZnVsbC1mbG93LXNhbHQ").unwrap();
+    let hash = Argon2::default()
+        .hash_password(password.as_bytes(), &salt)
+        .unwrap()
+        .to_string();
+    db.upsert_account(address, &hash).unwrap();
+}
+
+#[tokio::test]
+async fn submission_queues_raw_message_then_worker_delivers_it() {
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    add_account(&db, "alice@example.com", "secret-password");
+
+    let ctx = Arc::new(SubmissionContext {
+        config: SubmissionConfig {
+            max_message_size: 1024 * 1024,
+            allow_plaintext_auth: true,
+        },
+        db: Arc::clone(&db),
+        helo_domain: "mail.example.com".into(),
+        tls_offered: false,
+    });
+    let server = SubmissionServer::bind("127.0.0.1:0", ctx, None)
+        .await
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.run(async move {
+        let _ = stop_rx.await;
+    }));
+
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let mut client = Client::new(stream);
+    client.expect("220").await;
+    let capabilities = client.ehlo().await;
+    assert!(
+        capabilities
+            .iter()
+            .any(|line| line.contains("AUTH PLAIN LOGIN")),
+        "{capabilities:?}"
+    );
+
+    let credentials =
+        base64::engine::general_purpose::STANDARD.encode(b"\0alice@example.com\0secret-password");
+    client.send(&format!("AUTH PLAIN {credentials}")).await;
+    client.expect("235").await;
+    client.send("MAIL FROM:<alice@example.com>").await;
+    client.expect("250").await;
+    client.send("RCPT TO:<bob@remote.org>").await;
+    client.expect("250").await;
+    client.send("DATA").await;
+    client.expect("354").await;
+    for line in [
+        "From: alice@example.com",
+        "To: bob@remote.org",
+        "Subject: submitted",
+        "",
+        "hello over 587",
+    ] {
+        client.send(line).await;
+    }
+    client.send(".").await;
+    let queued = client.expect("250").await;
+    assert!(queued[0].contains("queued as"), "{queued:?}");
+    client.quit().await;
+    drop(client);
+    stop_server(stop_tx, task).await;
+
+    let transport = Arc::new(RecordingTransport::new(false));
+    let worker = QueueWorker::new(Arc::clone(&db), Arc::clone(&transport), queue_cfg());
+    let outcome = worker.run_once().await.unwrap();
+    assert_eq!(outcome.delivered, 1);
+
+    let delivered = transport.delivered.lock().unwrap();
+    match &delivered[0] {
+        QueuePayload::Raw { from, to, data } => {
+            assert_eq!(from, "alice@example.com");
+            assert_eq!(to, &vec!["bob@remote.org".to_string()]);
+            let text = String::from_utf8_lossy(data);
+            assert!(text.contains("Subject: submitted"), "{text}");
+            assert!(text.contains("hello over 587"), "{text}");
+        }
+        other => panic!("expected raw payload, got {other:?}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3c. IMAP over TCP: login, select, fetch, store
+// ---------------------------------------------------------------------------
+
+struct ImapClient {
+    reader: BufReader<tokio::io::ReadHalf<TcpStream>>,
+    writer: tokio::io::WriteHalf<TcpStream>,
+}
+
+impl ImapClient {
+    fn new(stream: TcpStream) -> Self {
+        let (reader, writer) = tokio::io::split(stream);
+        Self {
+            reader: BufReader::new(reader),
+            writer,
+        }
+    }
+
+    async fn send(&mut self, line: &str) {
+        self.writer
+            .write_all(format!("{line}\r\n").as_bytes())
+            .await
+            .unwrap();
+        self.writer.flush().await.unwrap();
+    }
+
+    async fn line(&mut self) -> String {
+        let mut line = String::new();
+        let read = self.reader.read_line(&mut line).await.unwrap();
+        assert!(read > 0, "IMAP server closed the connection");
+        line.trim_end().to_string()
+    }
+
+    async fn command(&mut self, line: &str) -> Vec<String> {
+        let tag = line.split(' ').next().unwrap().to_string();
+        self.send(line).await;
+        let mut lines = Vec::new();
+        loop {
+            let line = self.line().await;
+            let done = line.starts_with(&format!("{tag} "));
+            lines.push(line);
+            if done {
+                return lines;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn imap_serves_inbox_over_tcp() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::open_in_memory().unwrap());
+    add_account(&db, "alice@example.com", "secret-password");
+    let maildir = Arc::new(MaildirWriter::new(dir.path()));
+    let raw = "From: bob@remote.org\r\n\
+               To: alice@example.com\r\n\
+               Subject: Imap hello\r\n\
+               \r\n\
+               imap body\r\n";
+    let path = maildir
+        .deliver("alice@example.com", raw.as_bytes())
+        .unwrap();
+    db.insert_message(&ReceivedMessage {
+        mailbox: "alice@example.com".into(),
+        sender: "bob@remote.org".into(),
+        subject: "Imap hello".into(),
+        message_id: None,
+        maildir_path: path.to_string_lossy().into_owned(),
+        size: raw.len() as u64,
+        spf: None,
+        attachments: Vec::new(),
+        received_at: chrono::Utc::now().timestamp(),
+    })
+    .unwrap();
+
+    let ctx = Arc::new(ImapContext {
+        options: ImapOptions {
+            max_append_size: 1024 * 1024,
+            allow_plaintext_auth: true,
+            tls_offered: false,
+            helo_domain: "mail.example.com".into(),
+        },
+        db: Arc::clone(&db),
+        maildir,
+    });
+    let server = ImapServer::bind("127.0.0.1:0", ctx, None).await.unwrap();
+    let addr = server.local_addr().unwrap();
+    let (stop_tx, stop_rx) = oneshot::channel::<()>();
+    let task = tokio::spawn(server.run(async move {
+        let _ = stop_rx.await;
+    }));
+
+    let mut client = ImapClient::new(TcpStream::connect(addr).await.unwrap());
+    let greeting = client.line().await;
+    assert!(greeting.starts_with("* OK"), "{greeting}");
+    assert!(greeting.contains("IMAP4rev1"), "{greeting}");
+
+    let lines = client
+        .command("a1 LOGIN alice@example.com secret-password")
+        .await;
+    assert!(lines.last().unwrap().starts_with("a1 OK"), "{lines:?}");
+
+    let lines = client.command("a2 SELECT INBOX").await;
+    assert!(lines.iter().any(|line| line == "* 1 EXISTS"), "{lines:?}");
+
+    let lines = client.command("a3 FETCH 1 (UID FLAGS RFC822.SIZE)").await;
+    let fetch = &lines[0];
+    assert!(fetch.contains("UID 1"), "{fetch}");
+    assert!(fetch.contains("FLAGS ()"), "{fetch}");
+
+    let lines = client.command("a4 STORE 1 +FLAGS (\\Seen)").await;
+    assert!(
+        lines.iter().any(|line| line.contains("\\Seen")),
+        "{lines:?}"
+    );
+    let lines = client.command("a5 SEARCH SEEN").await;
+    assert_eq!(lines[0], "* SEARCH 1");
+
+    let lines = client.command("a6 LOGOUT").await;
+    assert!(lines.last().unwrap().starts_with("a6 OK"), "{lines:?}");
+    drop(client);
+    stop_server(stop_tx, task).await;
 }
 
 // ---------------------------------------------------------------------------

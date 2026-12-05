@@ -15,6 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anymail_send::{Mail, Receipt, SendError, Sender};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde_json::{json, Value};
 
 use crate::backoff::backoff_delay;
@@ -62,13 +64,50 @@ impl QueueStatus {
     }
 }
 
+/// The logical content of a queued message.
+#[derive(Debug, Clone)]
+pub enum QueuePayload {
+    /// A structured message composed locally through [`Mail`].
+    Mail(Mail),
+    /// A raw RFC 5322 message submitted by an authenticated client.
+    ///
+    /// The bytes are preserved verbatim so MIME structure and signatures
+    /// created by the client survive relaying.
+    Raw {
+        /// Envelope sender.
+        from: String,
+        /// Envelope recipients.
+        to: Vec<String>,
+        /// Full RFC 5322 message (CRLF line endings).
+        data: Vec<u8>,
+    },
+}
+
+impl QueuePayload {
+    /// Envelope sender used for delivery.
+    pub fn envelope_from(&self) -> &str {
+        match self {
+            QueuePayload::Mail(mail) => &mail.from,
+            QueuePayload::Raw { from, .. } => from,
+        }
+    }
+
+    /// Envelope recipients used for delivery.
+    pub fn recipients(&self) -> &[String] {
+        match self {
+            QueuePayload::Mail(mail) => &mail.to,
+            QueuePayload::Raw { to, .. } => to,
+        }
+    }
+}
+
 /// A message claimed for delivery.
 #[derive(Debug, Clone)]
 pub struct QueueItem {
     /// Storage row id.
     pub id: i64,
-    /// The logical message to deliver.
-    pub mail: Mail,
+    /// The payload to deliver.
+    pub payload: QueuePayload,
     /// Attempts already made (0 on first try).
     pub attempts: u32,
 }
@@ -87,6 +126,14 @@ pub struct QueueStats {
 pub trait OutboundQueue: Send + Sync {
     /// Persists `mail` and returns its row id.
     fn enqueue(&self, mail: Mail) -> impl Future<Output = Result<i64, QueueError>> + Send;
+
+    /// Persists a raw RFC 5322 message submitted by an authenticated client.
+    fn enqueue_raw(
+        &self,
+        from: &str,
+        to: &[String],
+        data: &[u8],
+    ) -> impl Future<Output = Result<i64, QueueError>> + Send;
 
     /// Atomically claims up to `limit` messages whose next attempt is due,
     /// increasing their attempt counter.
@@ -119,6 +166,70 @@ pub trait OutboundQueue: Send + Sync {
 
     /// Current queue counters.
     fn stats(&self) -> impl Future<Output = Result<QueueStats, QueueError>> + Send;
+}
+
+/// Serializes a [`QueuePayload`] into the JSON blob stored in the queue table.
+pub fn encode_payload(payload: &QueuePayload) -> Value {
+    match payload {
+        QueuePayload::Mail(mail) => {
+            let mut value = encode_mail(mail);
+            value["kind"] = json!("mail");
+            value
+        }
+        QueuePayload::Raw { from, to, data } => json!({
+            "kind": "raw",
+            "from": from,
+            "to": to,
+            "data": STANDARD.encode(data),
+        }),
+    }
+}
+
+/// Inverse of [`encode_payload`].
+///
+/// Rows written before the payload enum existed have no `kind` field and are
+/// decoded as structured mail.
+pub fn decode_payload(value: &Value) -> Result<QueuePayload, QueueError> {
+    match value.get("kind").and_then(Value::as_str) {
+        None | Some("mail") => Ok(QueuePayload::Mail(decode_mail(value)?)),
+        Some("raw") => {
+            let obj = value.as_object().ok_or_else(|| {
+                QueueError::Storage("queued raw mail is not a JSON object".into())
+            })?;
+            let field = |name: &str| -> Result<String, QueueError> {
+                obj.get(name)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        QueueError::Storage(format!(
+                            "queued raw mail missing string field {name:?}"
+                        ))
+                    })
+            };
+            let to = obj
+                .get("to")
+                .and_then(Value::as_array)
+                .ok_or_else(|| QueueError::Storage("queued raw mail missing recipients".into()))?
+                .iter()
+                .map(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| QueueError::Storage("recipient must be a string".into()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let data = STANDARD
+                .decode(field("data")?)
+                .map_err(|e| QueueError::Storage(format!("queued raw mail data: {e}")))?;
+            Ok(QueuePayload::Raw {
+                from: field("from")?,
+                to,
+                data,
+            })
+        }
+        Some(other) => Err(QueueError::Storage(format!(
+            "unknown queued payload kind {other:?}"
+        ))),
+    }
 }
 
 /// Serializes a [`Mail`] into the JSON blob stored in the queue table.
@@ -222,12 +333,18 @@ pub struct BatchOutcome {
 /// state machine can be exercised end-to-end with a controllable transport.
 pub trait MailTransport: Send + Sync {
     /// Attempts delivery once.
-    fn deliver(&self, mail: &Mail) -> impl Future<Output = Result<Receipt, SendError>> + Send;
+    fn deliver(
+        &self,
+        payload: &QueuePayload,
+    ) -> impl Future<Output = Result<Receipt, SendError>> + Send;
 }
 
 impl MailTransport for Sender {
-    async fn deliver(&self, mail: &Mail) -> Result<Receipt, SendError> {
-        self.send(mail).await
+    async fn deliver(&self, payload: &QueuePayload) -> Result<Receipt, SendError> {
+        match payload {
+            QueuePayload::Mail(mail) => self.send(mail).await,
+            QueuePayload::Raw { from, to, data } => self.send_raw(from, to, data).await,
+        }
     }
 }
 
@@ -269,7 +386,7 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
 
         for item in items {
             let id = item.id;
-            match self.sender.deliver(&item.mail).await {
+            match self.sender.deliver(&item.payload).await {
                 Ok(receipt) => {
                     tracing::info!(
                         queue_id = id,
@@ -401,6 +518,42 @@ mod tests {
     }
 
     #[test]
+    fn raw_payload_json_roundtrip() {
+        let payload = QueuePayload::Raw {
+            from: "you@example.com".into(),
+            to: vec!["a@b.org".into()],
+            data: b"From: you@example.com\r\n\r\nhello\r\n".to_vec(),
+        };
+        let decoded = decode_payload(&encode_payload(&payload)).expect("decodes");
+        match decoded {
+            QueuePayload::Raw { from, to, data } => {
+                assert_eq!(from, "you@example.com");
+                assert_eq!(to, vec!["a@b.org".to_string()]);
+                assert_eq!(data, b"From: you@example.com\r\n\r\nhello\r\n");
+            }
+            other => panic!("expected raw payload, got {other:?}"),
+        }
+        assert_eq!(payload.envelope_from(), "you@example.com");
+        assert_eq!(payload.recipients(), ["a@b.org"]);
+    }
+
+    #[test]
+    fn legacy_rows_without_kind_decode_as_mail() {
+        let mail = Mail {
+            from: "you@example.com".into(),
+            from_alias: None,
+            to: vec!["a@b.org".into()],
+            subject: "legacy".into(),
+            text: Some("body".into()),
+            html: None,
+        };
+        match decode_payload(&encode_mail(&mail)).expect("decodes") {
+            QueuePayload::Mail(decoded) => assert_eq!(decoded.subject, "legacy"),
+            other => panic!("expected mail payload, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn decode_rejects_malformed_json() {
         assert!(decode_mail(&serde_json::json!({ "from": "x@y" })).is_err());
         assert!(decode_mail(&serde_json::json!("nope")).is_err());
@@ -439,6 +592,15 @@ mod tests {
 
     impl OutboundQueue for FakeQueue {
         async fn enqueue(&self, _mail: Mail) -> Result<i64, QueueError> {
+            Ok(0)
+        }
+
+        async fn enqueue_raw(
+            &self,
+            _from: &str,
+            _to: &[String],
+            _data: &[u8],
+        ) -> Result<i64, QueueError> {
             Ok(0)
         }
 
@@ -517,7 +679,7 @@ mod tests {
     }
 
     impl MailTransport for FakeTransport {
-        async fn deliver(&self, _mail: &Mail) -> Result<Receipt, SendError> {
+        async fn deliver(&self, _payload: &QueuePayload) -> Result<Receipt, SendError> {
             match self.steps.lock().unwrap().pop_front() {
                 Some(Step::Ok) | None => Ok(Receipt::default()),
                 Some(Step::Retryable) => Err(retryable_error()),
@@ -529,14 +691,14 @@ mod tests {
     fn item(id: i64, attempts: u32) -> QueueItem {
         QueueItem {
             id,
-            mail: Mail {
+            payload: QueuePayload::Mail(Mail {
                 from: "you@example.com".into(),
                 from_alias: None,
                 to: vec!["a@b.org".into()],
                 subject: "queued".into(),
                 text: Some("body".into()),
                 html: None,
-            },
+            }),
             attempts,
         }
     }

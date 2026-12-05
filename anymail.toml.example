@@ -33,6 +33,21 @@ max_message_size = 26214400
 greylist = true
 greylist_window_secs = 300
 
+[submission]
+# 认证用户提交邮件的端口（RFC 6409）；复用 [smtp] 的 TLS 证书
+listen = "0.0.0.0:587"
+max_message_size = 26214400
+# 生产环境保持 false：未加密连接拒绝 AUTH
+allow_plaintext_auth = false
+
+[imap]
+# IMAP4rev1（STARTTLS）；同样复用 [smtp] 的 TLS 证书
+listen = "0.0.0.0:143"
+# 可选：隐式 TLS 端口
+# imaps_listen = "0.0.0.0:993"
+max_append_size = 26214400
+allow_plaintext_auth = false
+
 [store]
 maildir = "/var/mail/anymail"
 db_path = "/var/lib/anymail/anymail.db"

@@ -19,6 +19,7 @@ anymail-core = { workspace = true, default-features = false }
 rusqlite = { workspace = true }
 reqwest = { workspace = true }
 base64 = { workspace = true }
+argon2 = { workspace = true }
 chrono = { workspace = true }
 hmac = { workspace = true }
 sha1 = { workspace = true }

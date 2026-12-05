@@ -104,6 +104,34 @@ impl Sender {
             env_id: Some(receipt.env_id),
         })
     }
+
+    /// Relays a raw submitted message through DirectMail.
+    ///
+    /// The DirectMail API accepts subject plus plain/html bodies, so the raw
+    /// message is parsed; attachments cannot be relayed through this backend
+    /// and are dropped. Use the direct backend when attachments matter.
+    pub async fn send_raw(
+        &self,
+        from: &str,
+        to: &[String],
+        raw: &[u8],
+    ) -> Result<Receipt, SendError> {
+        let message = mail_parser::MessageParser::default()
+            .parse(raw)
+            .ok_or_else(|| SendError::InvalidMail("unparseable submitted message".into()))?;
+        let mail = Mail {
+            from: from.to_owned(),
+            from_alias: None,
+            to: to.to_vec(),
+            subject: message.subject().unwrap_or_default().to_owned(),
+            text: message
+                .body_text(0)
+                .map(|body| body.into_owned())
+                .or_else(|| Some(String::new())),
+            html: message.body_html(0).map(|body| body.into_owned()),
+        };
+        self.send(&mail).await
+    }
 }
 
 #[cfg(test)]

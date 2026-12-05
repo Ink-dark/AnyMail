@@ -10,10 +10,12 @@ pub mod queue;
 pub mod sender;
 
 pub use config::{
-    AnyMailConfig, ConfigError, DirectMailSection, DirectSection, MetricsConfig, QueueConfig,
-    SendBackend, SendConfig, ServerConfig, SmtpConfig, StoreConfig,
+    AnyMailConfig, ConfigError, DirectMailSection, DirectSection, ImapConfig, MetricsConfig,
+    QueueConfig, SendBackend, SendConfig, ServerConfig, SmtpConfig, StoreConfig, SubmissionConfig,
 };
-pub use queue::{OutboundQueue, QueueError, QueueItem, QueueStats, QueueStatus, QueueWorker};
+pub use queue::{
+    OutboundQueue, QueueError, QueueItem, QueuePayload, QueueStats, QueueStatus, QueueWorker,
+};
 pub use sender::build_sender;
 
 // Re-exported so storage/orchestration crates do not need to name the send

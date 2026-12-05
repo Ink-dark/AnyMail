@@ -480,7 +480,7 @@ struct Transaction {
     recipients: Vec<String>,
 }
 
-fn split_command(line: &str) -> (&str, &str) {
+pub(crate) fn split_command(line: &str) -> (&str, &str) {
     match line.split_once(' ') {
         Some((verb, rest)) => (verb, rest.trim_start()),
         None => (line, ""),
@@ -496,13 +496,13 @@ fn strip_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 /// Parses `FROM:<addr> [SIZE=n]` and returns the address plus raw parameters.
-fn parse_mail_from(rest: &str) -> Option<(String, String)> {
+pub(crate) fn parse_mail_from(rest: &str) -> Option<(String, String)> {
     let rest = strip_prefix_ci(rest, "FROM:")?.trim_start();
     parse_path(rest)
 }
 
 /// Parses `TO:<addr> [params]`.
-fn parse_rcpt_to(rest: &str) -> Option<(String, String)> {
+pub(crate) fn parse_rcpt_to(rest: &str) -> Option<(String, String)> {
     let rest = strip_prefix_ci(rest, "TO:")?.trim_start();
     parse_path(rest)
 }
@@ -524,7 +524,7 @@ fn parse_path(rest: &str) -> Option<(String, String)> {
 }
 
 /// `SIZE=` parameter from a MAIL command, if present.
-fn declared_size(params: &str) -> Option<u64> {
+pub(crate) fn declared_size(params: &str) -> Option<u64> {
     params
         .split_whitespace()
         .find_map(|param| strip_prefix_ci(param, "SIZE="))
@@ -532,7 +532,7 @@ fn declared_size(params: &str) -> Option<u64> {
 }
 
 /// Pragmatic address validation: one `@`, non-empty local part, dotted domain.
-fn is_valid_address(address: &str) -> bool {
+pub(crate) fn is_valid_address(address: &str) -> bool {
     if address.contains(' ') || address.contains('<') || address.contains('>') {
         return false;
     }

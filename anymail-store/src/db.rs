@@ -9,7 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anymail_core::queue::{
-    decode_mail, encode_mail, OutboundQueue, QueueError, QueueItem, QueueStats, QueueStatus,
+    decode_payload, encode_payload, OutboundQueue, QueueError, QueueItem, QueuePayload, QueueStats,
+    QueueStatus,
 };
 use anymail_core::{Mail, Receipt};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -19,6 +20,13 @@ use crate::{AttachmentRef, StoreError, StoreResult};
 /// Current unix time in seconds.
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+/// Case-insensitive membership test for a space-separated IMAP flag list.
+fn has_flag(flags: &str, wanted: &str) -> bool {
+    flags
+        .split_whitespace()
+        .any(|flag| flag.eq_ignore_ascii_case(wanted))
 }
 
 /// A message that has just been received and stored.
@@ -50,6 +58,19 @@ pub struct StoredMessage {
     pub spf: Option<String>,
     pub attachments: Vec<AttachmentRef>,
     pub received_at: i64,
+}
+
+/// IMAP mailbox counters (`STATUS` / `SELECT`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MailboxStatus {
+    /// Number of messages in the mailbox.
+    pub messages: u64,
+    /// Messages without the `\Seen` flag.
+    pub unseen: u64,
+    /// UID that will be assigned to the next delivered message.
+    pub uidnext: i64,
+    /// UID validity value (immutable for the lifetime of this store).
+    pub uidvalidity: i64,
 }
 
 /// Outcome of a greylist check (FR-R6).
@@ -143,6 +164,16 @@ impl Database {
             );
             CREATE INDEX IF NOT EXISTS idx_queue_due
                 ON outbound_queue (status, next_attempt_at);
+
+            CREATE TABLE IF NOT EXISTS message_flags (
+                message_id INTEGER PRIMARY KEY,
+                flags      TEXT NOT NULL DEFAULT ''
+            );
+
+            CREATE TABLE IF NOT EXISTS folders (
+                mailbox    TEXT PRIMARY KEY,
+                created_at INTEGER NOT NULL
+            );
             "#,
         )?;
         Ok(())
@@ -167,6 +198,22 @@ impl Database {
         })
         .await
         .map_err(|e| QueueError::Storage(format!("blocking task panicked: {e}")))?
+    }
+
+    /// Serializes and inserts one queue payload.
+    async fn enqueue_payload(&self, payload: QueuePayload) -> Result<i64, QueueError> {
+        let envelope = serde_json::to_string(&encode_payload(&payload))?;
+        self.blocking(move |conn| {
+            let ts = now();
+            conn.execute(
+                "INSERT INTO outbound_queue
+                     (envelope, status, attempts, next_attempt_at, created_at, updated_at)
+                 VALUES (?1, 'pending', 0, ?2, ?2, ?2)",
+                params![envelope, ts],
+            )?;
+            Ok(conn.last_insert_rowid())
+        })
+        .await
     }
 
     // ---------------------------------------------------------------- mail
@@ -226,6 +273,233 @@ impl Database {
         Ok(out)
     }
 
+    /// Messages in a mailbox ordered by UID (ascending), i.e. IMAP sequence
+    /// order. The message id doubles as the IMAP UID.
+    pub fn list_mailbox_by_uid(&self, mailbox: &str) -> StoreResult<Vec<StoredMessage>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, mailbox, sender, subject, message_id, maildir_path, size, spf,
+                    attachments, received_at
+             FROM messages WHERE mailbox = ?1
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map(params![mailbox], row_to_message)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row??);
+        }
+        Ok(out)
+    }
+
+    /// IMAP `STATUS` counters for a mailbox.
+    pub fn mailbox_status(&self, mailbox: &str) -> StoreResult<MailboxStatus> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, COALESCE(f.flags, '')
+             FROM messages m
+             LEFT JOIN message_flags f ON f.message_id = m.id
+             WHERE m.mailbox = ?1",
+        )?;
+        let rows = stmt.query_map(params![mailbox], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut status = MailboxStatus {
+            uidnext: 1,
+            uidvalidity: 1,
+            ..MailboxStatus::default()
+        };
+        for row in rows {
+            let (id, flags) = row?;
+            status.messages += 1;
+            if !has_flag(&flags, "\\Seen") {
+                status.unseen += 1;
+            }
+            status.uidnext = status.uidnext.max(id + 1);
+        }
+        Ok(status)
+    }
+
+    /// Flags for one message, space-separated (empty when never set).
+    pub fn flags_for(&self, message_id: i64) -> StoreResult<String> {
+        let conn = self.lock();
+        let flags: Option<String> = conn
+            .query_row(
+                "SELECT flags FROM message_flags WHERE message_id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(flags.unwrap_or_default())
+    }
+
+    /// Replaces the flags of one message.
+    pub fn set_flags(&self, message_id: i64, flags: &str) -> StoreResult<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO message_flags (message_id, flags) VALUES (?1, ?2)
+             ON CONFLICT(message_id) DO UPDATE SET flags = excluded.flags",
+            params![message_id, flags],
+        )?;
+        Ok(())
+    }
+
+    /// Deletes a message row (and its flags), returning the removed metadata
+    /// so the caller can unlink the maildir file.
+    pub fn delete_message(&self, message_id: i64) -> StoreResult<Option<StoredMessage>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let message = tx
+            .query_row(
+                "SELECT id, mailbox, sender, subject, message_id, maildir_path, size, spf,
+                        attachments, received_at
+                 FROM messages WHERE id = ?1",
+                params![message_id],
+                row_to_message,
+            )
+            .optional()?;
+        tx.execute(
+            "DELETE FROM message_flags WHERE message_id = ?1",
+            params![message_id],
+        )?;
+        tx.execute("DELETE FROM messages WHERE id = ?1", params![message_id])?;
+        tx.commit()?;
+        message.transpose()
+    }
+
+    // ------------------------------------------------------------- folders
+
+    /// Creates a folder row; returns `false` when it already existed.
+    pub fn create_mailbox(&self, mailbox: &str) -> StoreResult<bool> {
+        let conn = self.lock();
+        let changed = conn.execute(
+            "INSERT OR IGNORE INTO folders (mailbox, created_at) VALUES (?1, ?2)",
+            params![mailbox, now()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Whether a folder exists (has metadata or holds messages).
+    pub fn mailbox_exists(&self, mailbox: &str) -> StoreResult<bool> {
+        let conn = self.lock();
+        let found: Option<i64> = conn
+            .query_row(
+                "SELECT 1 FROM folders WHERE mailbox = ?1
+                 UNION SELECT 1 FROM messages WHERE mailbox = ?1 LIMIT 1",
+                params![mailbox],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// All mailbox keys belonging to `account`, including `account` itself
+    /// (INBOX). Sorted and deduplicated.
+    pub fn list_mailboxes(&self, account: &str) -> StoreResult<Vec<String>> {
+        let conn = self.lock();
+        let prefix = format!("{account}/");
+        let mut stmt = conn.prepare(
+            "SELECT mailbox FROM folders
+             WHERE mailbox = ?1 OR substr(mailbox, 1, ?2) = ?3
+             UNION
+             SELECT mailbox FROM messages
+             WHERE mailbox = ?1 OR substr(mailbox, 1, ?2) = ?3
+             ORDER BY mailbox",
+        )?;
+        let rows = stmt.query_map(params![account, prefix.len() as i64, prefix], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut out: Vec<String> = rows.collect::<Result<Vec<_>, _>>()?;
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// Deletes a folder and every message inside it (including child
+    /// folders), returning the maildir paths that should be unlinked.
+    pub fn delete_mailbox(&self, mailbox: &str) -> StoreResult<Vec<String>> {
+        let mut conn = self.lock();
+        let prefix = format!("{mailbox}/");
+        let tx = conn.transaction()?;
+
+        let paths = {
+            let mut stmt = tx.prepare(
+                "SELECT maildir_path FROM messages
+                 WHERE mailbox = ?1 OR substr(mailbox, 1, ?2) = ?3",
+            )?;
+            let rows = stmt.query_map(params![mailbox, prefix.len() as i64, prefix], |row| {
+                row.get::<_, String>(0)
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        tx.execute(
+            "DELETE FROM message_flags WHERE message_id IN (
+                SELECT id FROM messages
+                WHERE mailbox = ?1 OR substr(mailbox, 1, ?2) = ?3
+             )",
+            params![mailbox, prefix.len() as i64, prefix],
+        )?;
+        tx.execute(
+            "DELETE FROM messages WHERE mailbox = ?1 OR substr(mailbox, 1, ?2) = ?3",
+            params![mailbox, prefix.len() as i64, prefix],
+        )?;
+        tx.execute(
+            "DELETE FROM folders WHERE mailbox = ?1 OR substr(mailbox, 1, ?2) = ?3",
+            params![mailbox, prefix.len() as i64, prefix],
+        )?;
+        tx.commit()?;
+        Ok(paths)
+    }
+
+    /// Renames a folder (and its children), rewriting stored maildir paths
+    /// from `old_dir` to `new_dir`.
+    pub fn rename_mailbox(
+        &self,
+        from: &str,
+        to: &str,
+        old_dir: &str,
+        new_dir: &str,
+    ) -> StoreResult<()> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+
+        // Exact folder.
+        tx.execute(
+            "UPDATE folders SET mailbox = ?2 WHERE mailbox = ?1",
+            params![from, to],
+        )?;
+        // Child folders.
+        tx.execute(
+            "UPDATE folders SET mailbox = ?2 || substr(mailbox, length(?1) + 1)
+             WHERE substr(mailbox, 1, length(?1) + 1) = ?1 || '/'",
+            params![from, to],
+        )?;
+        // Messages in the exact folder: mailbox + maildir path.
+        tx.execute(
+            "UPDATE messages
+             SET mailbox = ?2,
+                 maildir_path = CASE
+                     WHEN substr(maildir_path, 1, length(?3)) = ?3
+                     THEN ?4 || substr(maildir_path, length(?3) + 1)
+                     ELSE maildir_path END
+             WHERE mailbox = ?1",
+            params![from, to, old_dir, new_dir],
+        )?;
+        // Messages in child folders.
+        tx.execute(
+            "UPDATE messages
+             SET mailbox = ?2 || substr(mailbox, length(?1) + 1),
+                 maildir_path = CASE
+                     WHEN substr(maildir_path, 1, length(?3)) = ?3
+                     THEN ?4 || substr(maildir_path, length(?3) + 1)
+                     ELSE maildir_path END
+             WHERE substr(mailbox, 1, length(?1) + 1) = ?1 || '/'",
+            params![from, to, old_dir, new_dir],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     // ------------------------------------------------------------ accounts
 
     /// Inserts or updates an account (password must already be hashed).
@@ -250,6 +524,33 @@ impl Database {
             )
             .optional()?;
         Ok(found.is_some())
+    }
+
+    /// Verifies a plaintext password against the stored Argon2 hash.
+    ///
+    /// Unknown accounts and malformed hashes both return `false` so callers
+    /// cannot distinguish them.
+    pub fn verify_account(&self, address: &str, password: &str) -> StoreResult<bool> {
+        use argon2::password_hash::{PasswordHash, PasswordVerifier};
+
+        let hash: Option<String> = {
+            let conn = self.lock();
+            conn.query_row(
+                "SELECT password_hash FROM accounts WHERE address = ?1",
+                params![address.to_ascii_lowercase()],
+                |row| row.get(0),
+            )
+            .optional()?
+        };
+        let Some(hash) = hash else {
+            return Ok(false);
+        };
+        let Ok(parsed) = PasswordHash::new(&hash) else {
+            return Ok(false);
+        };
+        Ok(argon2::Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok())
     }
 
     /// All local account addresses.
@@ -348,16 +649,14 @@ fn row_to_message(row: &Row<'_>) -> rusqlite::Result<StoreResult<StoredMessage>>
 
 impl OutboundQueue for Database {
     async fn enqueue(&self, mail: Mail) -> Result<i64, QueueError> {
-        let envelope = serde_json::to_string(&encode_mail(&mail))?;
-        self.blocking(move |conn| {
-            let ts = now();
-            conn.execute(
-                "INSERT INTO outbound_queue
-                     (envelope, status, attempts, next_attempt_at, created_at, updated_at)
-                 VALUES (?1, 'pending', 0, ?2, ?2, ?2)",
-                params![envelope, ts],
-            )?;
-            Ok(conn.last_insert_rowid())
+        self.enqueue_payload(QueuePayload::Mail(mail)).await
+    }
+
+    async fn enqueue_raw(&self, from: &str, to: &[String], data: &[u8]) -> Result<i64, QueueError> {
+        self.enqueue_payload(QueuePayload::Raw {
+            from: from.to_owned(),
+            to: to.to_vec(),
+            data: data.to_vec(),
         })
         .await
     }
@@ -394,10 +693,11 @@ impl OutboundQueue for Database {
                     params![id, ts + LEASE_SECS, ts],
                 )?;
                 let value: serde_json::Value = serde_json::from_str(&envelope)?;
-                let mail = decode_mail(&value).map_err(|e| StoreError::Other(e.to_string()))?;
+                let payload =
+                    decode_payload(&value).map_err(|e| StoreError::Other(e.to_string()))?;
                 items.push(QueueItem {
                     id,
-                    mail,
+                    payload,
                     attempts: attempts.max(0) as u32 + 1,
                 });
             }
@@ -546,6 +846,158 @@ mod tests {
     }
 
     #[test]
+    fn verify_account_checks_argon2_password() {
+        use argon2::password_hash::SaltString;
+        use argon2::{Argon2, PasswordHasher};
+
+        let db = db();
+        let salt = SaltString::from_b64("c2FsdC1mb3ItdGVzdA").unwrap();
+        let hash = Argon2::default()
+            .hash_password(b"correct-horse", &salt)
+            .unwrap()
+            .to_string();
+        db.upsert_account("alice@example.com", &hash).unwrap();
+
+        assert!(db
+            .verify_account("alice@example.com", "correct-horse")
+            .unwrap());
+        // Lookup is case-insensitive, the password is not.
+        assert!(db
+            .verify_account("ALICE@example.com", "correct-horse")
+            .unwrap());
+        assert!(!db.verify_account("alice@example.com", "wrong").unwrap());
+        assert!(!db
+            .verify_account("bob@example.com", "correct-horse")
+            .unwrap());
+        // A malformed stored hash must not panic or authenticate.
+        db.upsert_account("broken@example.com", "not-a-hash")
+            .unwrap();
+        assert!(!db.verify_account("broken@example.com", "anything").unwrap());
+    }
+
+    #[test]
+    fn flags_and_mailbox_status() {
+        let db = db();
+        let mailbox = "alice@example.com";
+        let first = db
+            .insert_message(&ReceivedMessage {
+                mailbox: mailbox.into(),
+                sender: "bob@remote.org".into(),
+                subject: "one".into(),
+                message_id: None,
+                maildir_path: "/tmp/1".into(),
+                size: 10,
+                spf: None,
+                attachments: Vec::new(),
+                received_at: now(),
+            })
+            .unwrap();
+        let _second = db
+            .insert_message(&ReceivedMessage {
+                mailbox: mailbox.into(),
+                sender: "bob@remote.org".into(),
+                subject: "two".into(),
+                message_id: None,
+                maildir_path: "/tmp/2".into(),
+                size: 20,
+                spf: None,
+                attachments: Vec::new(),
+                received_at: now(),
+            })
+            .unwrap();
+
+        assert_eq!(db.flags_for(first).unwrap(), "");
+        let status = db.mailbox_status(mailbox).unwrap();
+        assert_eq!(status.messages, 2);
+        assert_eq!(status.unseen, 2);
+        assert_eq!(status.uidnext, first + 2);
+        assert_eq!(status.uidvalidity, 1);
+
+        db.set_flags(first, "\\Seen \\Flagged").unwrap();
+        assert_eq!(db.flags_for(first).unwrap(), "\\Seen \\Flagged");
+        let status = db.mailbox_status(mailbox).unwrap();
+        assert_eq!(status.unseen, 1);
+
+        let ordered = db.list_mailbox_by_uid(mailbox).unwrap();
+        assert_eq!(ordered.len(), 2);
+        assert!(ordered[0].id < ordered[1].id);
+
+        let deleted = db.delete_message(first).unwrap().expect("exists");
+        assert_eq!(deleted.maildir_path, "/tmp/1");
+        assert!(db.get_message(first).unwrap().is_none());
+        assert_eq!(db.mailbox_status(mailbox).unwrap().messages, 1);
+    }
+
+    #[test]
+    fn folders_create_list_rename_and_delete() {
+        let db = db();
+        let account = "alice@example.com";
+        assert!(db.create_mailbox(account).unwrap());
+        assert!(!db.create_mailbox(account).unwrap());
+        assert!(db.create_mailbox("alice@example.com/Archive").unwrap());
+        assert!(db.create_mailbox("alice@example.com/Archive/2025").unwrap());
+        assert!(db.mailbox_exists("alice@example.com/Archive").unwrap());
+        assert!(!db.mailbox_exists("alice@example.com/Nope").unwrap());
+
+        let mailboxes = db.list_mailboxes(account).unwrap();
+        assert_eq!(
+            mailboxes,
+            vec![
+                "alice@example.com".to_string(),
+                "alice@example.com/Archive".to_string(),
+                "alice@example.com/Archive/2025".to_string()
+            ]
+        );
+        // Another account's folders are not visible.
+        assert!(db.list_mailboxes("bob@example.com").unwrap().is_empty());
+
+        db.rename_mailbox(
+            "alice@example.com/Archive",
+            "alice@example.com/Old",
+            "/mail/example.com/alice/.Archive",
+            "/mail/example.com/alice/.Old",
+        )
+        .unwrap();
+        assert_eq!(
+            db.list_mailboxes(account).unwrap(),
+            vec![
+                "alice@example.com".to_string(),
+                "alice@example.com/Old".to_string(),
+                "alice@example.com/Old/2025".to_string()
+            ]
+        );
+
+        let removed = db.delete_mailbox("alice@example.com/Old").unwrap();
+        assert!(removed.is_empty());
+        // Only the account's own (INBOX) row remains.
+        assert_eq!(
+            db.list_mailboxes(account).unwrap(),
+            vec![account.to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn queue_enqueue_raw_preserves_bytes() {
+        let db = db();
+        let raw = b"From: you@example.com\r\n\r\nhello\r\n";
+        let id = db
+            .enqueue_raw("you@example.com", &["them@remote.org".into()], raw)
+            .await
+            .unwrap();
+        let claimed = db.claim_due(10).await.unwrap();
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].id, id);
+        match &claimed[0].payload {
+            QueuePayload::Raw { from, to, data } => {
+                assert_eq!(from, "you@example.com");
+                assert_eq!(to, &vec!["them@remote.org".to_string()]);
+                assert_eq!(data.as_slice(), raw);
+            }
+            other => panic!("expected raw payload, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn greylist_defers_then_passes() {
         let db = db();
         let window = Duration::from_secs(300);
@@ -588,7 +1040,10 @@ mod tests {
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].id, id);
         assert_eq!(claimed[0].attempts, 1);
-        assert_eq!(claimed[0].mail.to, vec!["them@remote.org"]);
+        match &claimed[0].payload {
+            QueuePayload::Mail(mail) => assert_eq!(mail.to, vec!["them@remote.org"]),
+            other => panic!("expected mail payload, got {other:?}"),
+        }
 
         // Claimed messages are leased: a second scan must not return them.
         assert!(db.claim_due(10).await.unwrap().is_empty());
@@ -638,7 +1093,10 @@ mod tests {
         let claimed = db.claim_due(10).await.unwrap();
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].attempts, 2);
-        assert_eq!(claimed[0].mail.subject, "hello");
+        match &claimed[0].payload {
+            QueuePayload::Mail(mail) => assert_eq!(mail.subject, "hello"),
+            other => panic!("expected mail payload, got {other:?}"),
+        }
     }
 
     #[test]

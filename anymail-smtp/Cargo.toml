@@ -23,9 +23,11 @@ viaspf = { workspace = true }
 async-trait = "0.1"
 hickory-resolver = { workspace = true }
 chrono = { workspace = true }
+base64 = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 mail-parser = "0.9"
 
 [dev-dependencies]
 tempfile = "3"
+argon2 = { workspace = true }

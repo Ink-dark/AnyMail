@@ -18,10 +18,14 @@
 pub mod server;
 pub mod session;
 pub mod spf;
+pub mod submission;
 
 pub use server::{tls_acceptor, SmtpServer, TlsError};
 pub use session::{SessionConfig, SessionContext, SessionOutcome};
 pub use spf::{SpfEvaluator, SpfVerdict};
+pub use submission::{
+    SubmissionConfig, SubmissionConnection, SubmissionContext, SubmissionOutcome, SubmissionServer,
+};
 
 use std::sync::Arc;
 

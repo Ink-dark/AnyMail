@@ -49,7 +49,25 @@ impl MaildirWriter {
     /// Creates the `tmp`/`new`/`cur` triplet for a mailbox and returns the
     /// mailbox directory.
     pub fn ensure_maildir(&self, mailbox: &str) -> StoreResult<PathBuf> {
-        let dir = mailbox_dir(&self.root, mailbox);
+        self.ensure_folder(mailbox, None)
+    }
+
+    /// Directory of a folder inside an account's maildir.
+    ///
+    /// `folder` is the IMAP path relative to the account (e.g. `Archive/2025`);
+    /// `None` is the INBOX itself. Folders use the Maildir++ convention: a
+    /// leading dot and `.` as the hierarchy separator.
+    pub fn folder_dir(&self, mailbox: &str, folder: Option<&str>) -> PathBuf {
+        let base = mailbox_dir(&self.root, mailbox);
+        match folder.filter(|f| !f.is_empty()) {
+            Some(folder) => base.join(format!(".{}", folder.replace('/', "."))),
+            None => base,
+        }
+    }
+
+    /// Creates the triplet for `folder` and returns its directory.
+    pub fn ensure_folder(&self, mailbox: &str, folder: Option<&str>) -> StoreResult<PathBuf> {
+        let dir = self.folder_dir(mailbox, folder);
         for sub in ["tmp", "new", "cur"] {
             std::fs::create_dir_all(dir.join(sub))?;
         }
@@ -59,7 +77,17 @@ impl MaildirWriter {
     /// Delivers `raw` into `mailbox` and returns the absolute path of the
     /// resulting file in `new/`.
     pub fn deliver(&self, mailbox: &str, raw: &[u8]) -> StoreResult<PathBuf> {
-        let dir = self.ensure_maildir(mailbox)?;
+        self.deliver_to(mailbox, None, raw)
+    }
+
+    /// Delivers `raw` into a folder of `mailbox`.
+    pub fn deliver_to(
+        &self,
+        mailbox: &str,
+        folder: Option<&str>,
+        raw: &[u8],
+    ) -> StoreResult<PathBuf> {
+        let dir = self.ensure_folder(mailbox, folder)?;
         let name = self.unique_name();
         let tmp = dir.join("tmp").join(&name);
         let dest = dir.join("new").join(&name);

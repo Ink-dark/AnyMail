@@ -6,6 +6,7 @@ members = [
     "anymail-send",
     "anymail-store",
     "anymail-smtp",
+    "anymail-imap",
     "anymail-core",
     "anymail",
 ]
@@ -68,6 +69,7 @@ aliyun-dm = { path = "aliyun-dm" }
 anymail-send = { path = "anymail-send", default-features = false }
 anymail-store = { path = "anymail-store", default-features = false }
 anymail-smtp = { path = "anymail-smtp", default-features = false }
+anymail-imap = { path = "anymail-imap", default-features = false }
 anymail-core = { path = "anymail-core", default-features = false }
 
 [profile.release]

@@ -16,8 +16,24 @@ use lettre::message::dkim::{
 use lettre::message::{Mailbox, Message, MultiPart};
 use lettre::transport::smtp::client::{AsyncSmtpConnection, TlsParameters};
 use lettre::transport::smtp::extension::ClientId;
+use mail_auth::common::crypto::{RsaKey, Sha256};
+use mail_auth::common::headers::HeaderWriter;
+use mail_auth::dkim::{Canonicalization, DkimSigner, Done};
 
 use crate::{Mail, Receipt, SendError};
+
+/// Headers covered by a raw-message DKIM signature. Missing headers are
+/// skipped by the signer (RFC 6376 §3.4).
+const RAW_DKIM_HEADERS: [&str; 8] = [
+    "From",
+    "To",
+    "Cc",
+    "Subject",
+    "Date",
+    "Message-ID",
+    "MIME-Version",
+    "Content-Type",
+];
 
 /// Configuration for the direct backend.
 #[derive(Debug, Clone)]
@@ -65,6 +81,8 @@ struct Inner {
     config: DirectConfig,
     resolver: TokioAsyncResolver,
     dkim: Option<DkimConfig>,
+    /// Signer for raw messages, sharing the same key as `dkim`.
+    raw_dkim: Option<DkimSigner<RsaKey<Sha256>, Done>>,
     rate: Mutex<(Instant, u32)>,
 }
 
@@ -75,7 +93,7 @@ impl Sender {
         let resolver = TokioAsyncResolver::tokio_from_system_conf()
             .map_err(|e| SendError::Config(format!("DNS resolver init: {e}")))?;
 
-        let dkim = match (&config.dkim_selector, &config.dkim_key_path) {
+        let (dkim, raw_dkim) = match (&config.dkim_selector, &config.dkim_key_path) {
             (Some(selector), Some(path)) => {
                 let pem = std::fs::read_to_string(path)
                     .map_err(|e| SendError::Config(format!("read dkim key {path:?}: {e}")))?;
@@ -96,18 +114,30 @@ impl Sender {
                 .iter()
                 .map(|h| lettre::message::header::HeaderName::new_from_ascii_str(h))
                 .collect();
-                Some(DkimConfig::new(
+                let structured = DkimConfig::new(
                     selector.clone(),
-                    domain,
+                    domain.clone(),
                     key,
                     headers,
                     DkimCanonicalization {
                         header: DkimCanonicalizationType::Relaxed,
                         body: DkimCanonicalizationType::Relaxed,
                     },
-                ))
+                );
+
+                // A separate signer is needed for raw submitted messages:
+                // lettre's signer only works on its typed `Message`.
+                let raw_key = RsaKey::<Sha256>::from_rsa_pem(&pem)
+                    .map_err(|e| SendError::Dkim(format!("parse dkim key: {e}")))?;
+                let raw = DkimSigner::from_key(raw_key)
+                    .domain(domain)
+                    .selector(selector.clone())
+                    .headers(RAW_DKIM_HEADERS)
+                    .header_canonicalization(Canonicalization::Relaxed)
+                    .body_canonicalization(Canonicalization::Relaxed);
+                (Some(structured), Some(raw))
             }
-            (None, None) => None,
+            (None, None) => (None, None),
             _ => {
                 return Err(SendError::Config(
                     "dkim_selector and dkim_key_path must be set together".into(),
@@ -126,6 +156,7 @@ impl Sender {
                 config,
                 resolver,
                 dkim,
+                raw_dkim,
                 rate: Mutex::new((Instant::now(), 0)),
             }),
         })
@@ -154,6 +185,105 @@ impl Sender {
             message_id: Some(message_id),
             ..Default::default()
         })
+    }
+
+    /// Delivers an already composed RFC 5322 message, preserving its bytes
+    /// (MIME parts, client signatures) instead of rebuilding it.
+    ///
+    /// Used by the submission port: the authenticated client owns the
+    /// message content, we only add a DKIM signature when configured.
+    pub async fn send_raw(
+        &self,
+        from: &str,
+        to: &[String],
+        raw: &[u8],
+    ) -> Result<Receipt, SendError> {
+        if from.is_empty() || !from.contains('@') {
+            return Err(SendError::InvalidMail(format!(
+                "bad envelope sender {from:?}"
+            )));
+        }
+        if to.is_empty() {
+            return Err(SendError::InvalidMail("no recipients".into()));
+        }
+        for recipient in to {
+            if !recipient.contains('@') {
+                return Err(SendError::InvalidMail(format!(
+                    "bad recipient {recipient:?}"
+                )));
+            }
+        }
+
+        let prepared = self.prepare_raw(raw)?;
+        let mut by_domain: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for recipient in to {
+            by_domain
+                .entry(domain_of(recipient))
+                .or_default()
+                .push(recipient.clone());
+        }
+
+        for (domain, rcpts) in &by_domain {
+            let envelope = Envelope::new(
+                Some(
+                    from.parse()
+                        .map_err(|e| SendError::InvalidMail(format!("from: {e}")))?,
+                ),
+                rcpts
+                    .iter()
+                    .map(|rcpt| {
+                        rcpt.parse()
+                            .map_err(|e| SendError::InvalidMail(format!("to {rcpt:?}: {e}")))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
+            )
+            .map_err(|e| SendError::InvalidMail(e.to_string()))?;
+            self.deliver_to_domain(domain, rcpts, &envelope, &prepared)
+                .await?;
+        }
+
+        Ok(Receipt {
+            backend: crate::BACKEND_NAME,
+            message_id: header_value(&prepared, "message-id"),
+            ..Default::default()
+        })
+    }
+
+    /// Normalizes line endings, adds the headers required by RFC 5322 when
+    /// the client omitted them, and applies DKIM signing.
+    fn prepare_raw(&self, raw: &[u8]) -> Result<Vec<u8>, SendError> {
+        let normalized = normalize_crlf(raw);
+        let (header_block, body) = split_headers(&normalized);
+
+        let mut prefix = String::new();
+        if !has_header(header_block, "date") {
+            prefix.push_str(&format!("Date: {}\r\n", chrono::Utc::now().to_rfc2822()));
+        }
+        if !has_header(header_block, "message-id") {
+            prefix.push_str(&format!(
+                "Message-ID: <{}@{}>\r\n",
+                uuid::Uuid::new_v4(),
+                domain_of(&self.inner.config.helo_domain)
+            ));
+        }
+
+        let mut message = Vec::with_capacity(prefix.len() + normalized.len() + 2);
+        message.extend_from_slice(prefix.as_bytes());
+        message.extend_from_slice(header_block);
+        message.extend_from_slice(b"\r\n");
+        message.extend_from_slice(body);
+
+        match &self.inner.raw_dkim {
+            Some(signer) => {
+                let signature = signer
+                    .sign(&message)
+                    .map_err(|e| SendError::Dkim(e.to_string()))?;
+                let mut signed = signature.to_header().into_bytes();
+                signed.extend_from_slice(&message);
+                Ok(signed)
+            }
+            None => Ok(message),
+        }
     }
 
     async fn deliver_to_domain(
@@ -345,6 +475,65 @@ fn domain_of(addr: &str) -> String {
     addr.rsplit_once('@')
         .map(|(_, d)| d.to_owned())
         .unwrap_or_else(|| addr.to_owned())
+}
+
+/// Converts bare-LF line endings to CRLF and guarantees a trailing CRLF.
+fn normalize_crlf(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 2);
+    for (index, byte) in raw.iter().enumerate() {
+        if *byte == b'\n' && (index == 0 || raw[index - 1] != b'\r') {
+            out.push(b'\r');
+        }
+        out.push(*byte);
+    }
+    if !out.ends_with(b"\r\n") {
+        out.extend_from_slice(b"\r\n");
+    }
+    out
+}
+
+/// Splits a message into (header block including its final CRLF, body).
+fn split_headers(raw: &[u8]) -> (&[u8], &[u8]) {
+    match raw.windows(4).position(|window| window == b"\r\n\r\n") {
+        Some(index) => (&raw[..index + 2], &raw[index + 4..]),
+        None => (raw, &[]),
+    }
+}
+
+/// Case-insensitive header presence check on a header block.
+fn has_header(header_block: &[u8], name: &str) -> bool {
+    header_block.split(|byte| *byte == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        line.len() > name.len()
+            && line[..name.len()].eq_ignore_ascii_case(name.as_bytes())
+            && line[name.len()] == b':'
+    })
+}
+
+/// Unfolded value of the first header with `name` (lowercase comparison).
+fn header_value(raw: &[u8], name: &str) -> Option<String> {
+    let (header_block, _) = split_headers(raw);
+    let text = String::from_utf8_lossy(header_block);
+    let lines: Vec<&str> = text.split("\r\n").collect();
+    let mut index = 0;
+    while index < lines.len() {
+        if let Some((field, value)) = lines[index].split_once(':') {
+            if field.eq_ignore_ascii_case(name) {
+                let mut value = value.trim().to_string();
+                // Unfold continuation lines (leading WSP).
+                while index + 1 < lines.len()
+                    && (lines[index + 1].starts_with(' ') || lines[index + 1].starts_with('\t'))
+                {
+                    index += 1;
+                    value.push(' ');
+                    value.push_str(lines[index].trim());
+                }
+                return Some(value);
+            }
+        }
+        index += 1;
+    }
+    None
 }
 
 fn format_mailbox(addr: &str, alias: &Option<String>) -> String {
@@ -584,5 +773,95 @@ mod tests {
             out.truncate(out.len() - 2);
         }
         out
+    }
+
+    #[test]
+    fn prepare_raw_normalizes_line_endings_and_adds_headers() {
+        let sender = Sender::from_config(DirectConfig {
+            dkim_selector: None,
+            dkim_key_path: None,
+            ..Default::default()
+        })
+        .expect("sender");
+        let prepared = sender
+            .prepare_raw(b"From: alice@example.com\nTo: bob@example.com\nSubject: raw\n\nbody\n")
+            .expect("prepare");
+        let text = String::from_utf8(prepared).expect("utf8");
+        assert!(text.contains("Date: "), "{text}");
+        assert!(text.contains("Message-ID: <"), "{text}");
+        assert!(text.contains("\r\n\r\nbody\r\n"), "{text}");
+        // Every LF must be part of a CRLF pair.
+        let bytes = text.as_bytes();
+        for (index, byte) in bytes.iter().enumerate() {
+            if *byte == b'\n' {
+                assert!(index > 0 && bytes[index - 1] == b'\r', "bare LF at {index}");
+            }
+        }
+    }
+
+    #[test]
+    fn prepare_raw_applies_dkim_signature() {
+        use rsa::pkcs1::EncodeRsaPrivateKey;
+        use rsa::RsaPrivateKey;
+
+        let key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).expect("keygen");
+        let pem = key.to_pkcs1_pem(rsa::pkcs1::LineEnding::LF).expect("pem");
+        let dir = std::env::temp_dir().join(format!("anymail-raw-dkim-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("tmpdir");
+        let key_path = dir.join("dkim.key");
+        std::fs::write(&key_path, pem.as_bytes()).expect("write key");
+
+        let sender = Sender::from_config(DirectConfig {
+            helo_domain: "mail.example.com".into(),
+            dkim_domain: Some("example.com".into()),
+            dkim_selector: Some("default".into()),
+            dkim_key_path: Some(key_path),
+            ..Default::default()
+        })
+        .expect("sender");
+
+        let prepared = sender
+            .prepare_raw(
+                b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: raw\r\n\r\nbody\r\n",
+            )
+            .expect("prepare");
+        let text = String::from_utf8(prepared).expect("utf8");
+        assert!(text.starts_with("DKIM-Signature:"), "{text}");
+        assert!(text.contains("d=example.com"), "{text}");
+        assert!(text.contains("s=default"), "{text}");
+        assert!(text.contains("a=rsa-sha256"), "{text}");
+        assert!(text.contains("bh="), "{text}");
+        assert!(text.contains("b="), "{text}");
+        // The message itself is still present after the signature.
+        assert!(text.contains("Subject: raw"), "{text}");
+        assert!(text.ends_with("\r\nbody\r\n"), "{text}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn send_raw_rejects_bad_envelope_before_network() {
+        let sender = Sender::from_config(DirectConfig {
+            dkim_selector: None,
+            dkim_key_path: None,
+            ..Default::default()
+        })
+        .expect("sender");
+        assert!(matches!(
+            sender
+                .send_raw("not-an-address", &["bob@example.com".into()], b"x")
+                .await,
+            Err(SendError::InvalidMail(_))
+        ));
+        assert!(matches!(
+            sender.send_raw("alice@example.com", &[], b"x").await,
+            Err(SendError::InvalidMail(_))
+        ));
+        assert!(matches!(
+            sender
+                .send_raw("alice@example.com", &["not-an-address".into()], b"x")
+                .await,
+            Err(SendError::InvalidMail(_))
+        ));
     }
 }
