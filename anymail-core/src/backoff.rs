@@ -25,10 +25,8 @@ pub fn backoff_delay(attempt: u32, base: Duration, max: Duration) -> Duration {
         return base;
     }
     let shift = attempt - 1;
-    let secs = base
-        .as_secs()
-        .checked_mul(1u64.checked_shl(shift).unwrap_or(u64::MAX))
-        .unwrap_or(u64::MAX);
+    let factor = 1u64.checked_shl(shift).unwrap_or(u64::MAX);
+    let secs = base.as_secs().saturating_mul(factor);
     Duration::from_secs(secs.min(max.as_secs().max(1)))
 }
 
