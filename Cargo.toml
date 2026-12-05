@@ -1,8 +1,6 @@
 [workspace]
 resolver = "2"
 members = [
-    "aliyun-dm-sys",
-    "aliyun-dm",
     "anymail-send",
     "anymail-store",
     "anymail-smtp",
@@ -10,6 +8,10 @@ members = [
     "anymail-core",
     "anymail",
 ]
+# The native DirectMail wrapper is retained for reference but no longer built
+# or tested: Aliyun's C/C++ SDK does not support advanced attachments yet, so
+# DirectMail delivery lives in `services/directmail` (Python SDK).
+exclude = ["aliyun-dm", "aliyun-dm-sys"]
 
 [workspace.package]
 version = "0.1.0"
@@ -64,8 +66,6 @@ clap = { version = "4", features = ["derive", "env"] }
 # crates can really opt out of the default backend: Cargo ignores a
 # `default-features = false` override when the workspace dependency leaves it
 # implicit. The send backend is selected exactly once, by the final binary.
-aliyun-dm-sys = { path = "aliyun-dm-sys" }
-aliyun-dm = { path = "aliyun-dm" }
 anymail-send = { path = "anymail-send", default-features = false }
 anymail-store = { path = "anymail-store", default-features = false }
 anymail-smtp = { path = "anymail-smtp", default-features = false }

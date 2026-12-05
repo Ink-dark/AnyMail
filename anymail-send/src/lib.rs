@@ -6,6 +6,10 @@
 //! * `backend-direct` (default): direct SMTP delivery to the recipient MX
 //!   with self-managed DKIM signing (lettre + its DKIM signer).
 //! * `backend-directmail`: relay through Aliyun DirectMail via [`aliyun-dm`].
+//!   **Retained but not built**: the upstream C/C++ SDK has no advanced
+//!   attachment support, so DirectMail delivery now runs in the standalone
+//!   Python service under `services/directmail`. The Rust code stays here for
+//!   a future native integration.
 //!
 //! Both expose the same unified API (`Sender::send(&Mail)`) so the upper
 //! layer never knows which backend is compiled in. Building with zero or

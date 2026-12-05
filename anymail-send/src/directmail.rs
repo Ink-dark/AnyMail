@@ -1,5 +1,12 @@
 //! DirectMail backend: relay mail through Aliyun DirectMail via the
-//! `aliyun-dm` SDK crate. AccessKeys are read from the environment
+//! `aliyun-dm` SDK crate.
+//!
+//! **Not compiled in the current build.** The official C/C++ SDK lacks
+//! advanced-attachment support, so production deployments use the standalone
+//! Python service in `services/directmail`. This module is kept for a future
+//! native integration and is only built with `--features backend-directmail`.
+//!
+//! AccessKeys are read from the environment
 //! (FR-S6), never from configuration files.
 
 use std::env;

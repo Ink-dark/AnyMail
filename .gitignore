@@ -7,3 +7,8 @@
 *.sqlite
 anymail.toml
 .DS_Store
+
+# Python service artifacts
+__pycache__/
+*.pyc
+.venv/

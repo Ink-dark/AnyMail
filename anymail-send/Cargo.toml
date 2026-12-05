@@ -16,7 +16,11 @@ backend-direct = [
     "dep:uuid",
     "dep:mail-auth",
 ]
-backend-directmail = ["dep:aliyun-dm", "dep:tokio", "dep:mail-parser"]
+# Retained, but deliberately not built or tested: DirectMail delivery moved to
+# `services/directmail` until the upstream C/C++ SDK supports attachments.
+# Re-add `aliyun-dm = { path = "../aliyun-dm", optional = true }` and
+# `"dep:aliyun-dm"` here to revive the native backend.
+backend-directmail = ["dep:tokio", "dep:mail-parser"]
 
 [dependencies]
 thiserror = { workspace = true }
@@ -29,8 +33,6 @@ tokio = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 mail-auth = { workspace = true, optional = true }
 mail-parser = { version = "0.9", optional = true }
-
-aliyun-dm = { workspace = true, optional = true, features = ["async"] }
 
 [dev-dependencies]
 tokio = { workspace = true }

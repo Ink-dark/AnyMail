@@ -239,21 +239,9 @@ impl RecordingTransport {
 
 /// A transient failure, expressed in the variant of the compiled backend.
 fn retryable_error() -> SendError {
-    #[cfg(feature = "backend-direct")]
-    {
-        SendError::Delivery {
-            host: "mx.remote.org".into(),
-            message: "451 temporary failure".into(),
-        }
-    }
-    #[cfg(feature = "backend-directmail")]
-    {
-        SendError::Dm(aliyun_dm::DmError::Api {
-            http_status: 500,
-            code: Some("Throttling".into()),
-            message: "slow down".into(),
-            request_id: None,
-        })
+    SendError::Delivery {
+        host: "mx.remote.org".into(),
+        message: "451 temporary failure".into(),
     }
 }
 

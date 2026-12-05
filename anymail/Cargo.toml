@@ -8,7 +8,10 @@ repository.workspace = true
 
 # Build matrix (PRD §6):
 #   cargo build --release --no-default-features --features backend-direct
-#   cargo build --release --no-default-features --features backend-directmail
+#
+# `backend-directmail` is retained for a future native integration but is not
+# built or tested today. DirectMail delivery is handled by the separate Python
+# service in `services/directmail`.
 [features]
 default = ["backend-direct"]
 backend-direct = [
@@ -56,5 +59,3 @@ tempfile = "3"
 rcgen = "0.13"
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
-# Building a retryable DirectMail error in the queue tests.
-aliyun-dm = { workspace = true }

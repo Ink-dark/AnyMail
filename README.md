@@ -1,6 +1,6 @@
 # AnyMail
 
-一个自托管的邮件服务：收信（SMTP/STARTTLS/SPF/反开放中继）、认证提交（submission）与 IMAP 访问，配合发信（**编译期二选一**：直连 MX 或阿里云 DirectMail）共用一套存储与编排层。
+一个自托管的邮件服务：收信（SMTP/STARTTLS/SPF/反开放中继）、认证提交（submission）与 IMAP 访问，配合直连 MX 发信共用一套存储与编排层。阿里云 DirectMail 发信由独立的 Python SDK 服务（`services/directmail`）承担，Rust 原生封装保留但不参与编译。
 
 - 需求文档：[docs/AnyMail_PRD.md](docs/AnyMail_PRD.md)
 
@@ -18,14 +18,14 @@
              anymail-core（配置 / 发信队列 / 退避重试）
                      │ 发信（feature 门控，仅一种后端进二进制）
          ┌───────────┴───────────┐
-  backend-direct          backend-directmail
-  lettre 直连 MX + DKIM     aliyun-dm → 阿里云 DirectMail
+  backend-direct
+  lettre 直连 MX + DKIM
 ```
 
 | Crate | 职责 |
 |---|---|
-| `aliyun-dm-sys` | DirectMail C 封装的裸 FFI 绑定 |
-| `aliyun-dm` | DirectMail 安全封装（`DmClient` / `DmError`） |
+| `aliyun-dm-sys` | DirectMail C 封装的裸 FFI 绑定（保留，未编译） |
+| `aliyun-dm` | DirectMail 安全封装（保留，未编译） |
 | `anymail-send` | 发信后端，`feature` 门控 + `compile_error!` 互斥断言，统一 `Sender::send(&Mail)` |
 | `anymail-store` | Maildir、SQLite 元数据、附件转存（本地 / OSS） |
 | `anymail-smtp` | 收信服务端：EHLO/MAIL/RCPT/DATA、STARTTLS、SPF、灰名单、反开放中继；以及认证提交端口（RFC 6409） |
@@ -41,8 +41,9 @@
 # 直连 MX + 自签 DKIM（默认）
 cargo build --release --no-default-features --features backend-direct
 
-# 阿里云 DirectMail 代发
-cargo build --release --no-default-features --features backend-directmail
+# 阿里云 DirectMail 代发：独立 Python 服务（官方 Python SDK，支持附件）
+cd services/directmail && pip install -r requirements.txt
+uvicorn app:app --host 0.0.0.0 --port 8081
 ```
 
 同时启用两个后端或一个都不启用都会在编译期报错（`anymail-send/src/lib.rs`）。
@@ -61,7 +62,7 @@ AccessKey 只从环境变量读取，不落配置文件：
 
 | 变量 | 用途 |
 |---|---|
-| `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET` | DirectMail 发信、OSS 附件 |
+| `ALIBABA_CLOUD_ACCESS_KEY_ID` / `ALIBABA_CLOUD_ACCESS_KEY_SECRET` | OSS 附件；DirectMail Python 服务 |
 | `ANYMAIL_CONFIG` | 默认配置文件路径 |
 | `ANYMAIL_PASSWORD` | `accounts add` 的密码来源 |
 
@@ -109,8 +110,8 @@ anymail --config anymail.toml accounts list
 `accounts` 表中的 Argon2 哈希，`MAIL FROM` 必须与登录地址一致（防伪造），随后
 `DATA` 的原始报文（剥除 `Bcc:` 头后保留客户端 MIME 与签名）直接进入发信队列（`enqueue_raw`）。
 直连后端会为原始报文补 `Date`/`Message-ID` 并按需追加 DKIM 签名（`d=` 默认取
-`From` 头域名，未配置 `dkim_domain` 时也能保持 DMARC 对齐）。DirectMail 后端无法透传
-附件（API 限制），遇到带附件的报文会返回不可重试错误并走退信，而不是静默丢弃附件。
+`From` 头域名，未配置 `dkim_domain` 时也能保持 DMARC 对齐）。DirectMail 由独立 Python
+服务处理，可透传附件；Rust 原生封装已停用，不再参与编译。
 
 `[imap]`（默认 `:143`，可选 `imaps_listen = ":993"`）提供 IMAP4rev1 子集：
 
@@ -132,7 +133,7 @@ UID 使用 SQLite 消息 id，`UIDVALIDITY` 固定为 1；文件夹以 `<address
 在重试时收到重复邮件。多收件人邮件的原始报文在 `queue_blobs` 中只存一份，各行仅引用
 它；所有行在同一事务中插入，避免部分入队。发信失败按指数退避重试
 （`base * 2^(n-1)`，上限 `backoff_max_secs`），达到 `max_attempts` 或遇到不可重试错误
-（地址非法、DKIM 错误、配置错误、带附件的 DirectMail 报错、DirectMail 永久拒绝）即标记为 `dead`。
+（地址非法、DKIM 错误、配置错误）即标记为 `dead`。
 同一封原始邮件只在最后一个收件人进入终态时生成**一封**汇总 DSN（列出所有失败收件人）；
 空发件人、`MAILER-DAEMON`/`postmaster` 以及自身退信不会再次触发，避免循环。
 队列状态持久化在 `[store].db_path` 的 `outbound_queue` / `queue_blobs` 表中。
@@ -151,7 +152,6 @@ UID 使用 SQLite 消息 id，`UIDVALIDITY` 固定为 1；文件夹以 `<address
 
 ```bash
 cargo test --workspace
-cargo test --workspace --no-default-features --features backend-directmail
 ```
 
 覆盖点包括：SMTP 状态机（EHLO/MAIL/RCPT/DATA 顺序、点转义、超长消息、灰名单、反中继）、

@@ -1,0 +1,5 @@
+fastapi>=0.110,<1
+uvicorn[standard]>=0.29,<1
+pydantic>=2,<3
+alibabacloud_dm20151123>=1.0.0
+alibabacloud_tea_openapi>=0.3.8
