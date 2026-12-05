@@ -93,16 +93,18 @@ anymail --config anymail.toml accounts list
 
 - 只接收 `[smtp].local_domains` 中的域，**绝不转发**第三方邮件（反开放中继）。
 - 配置了 `[smtp].tls_cert` / `tls_key` 时通告并支持 `STARTTLS`（RFC 3207），握手后重置会话状态。
-- 每封信写入 `Received:` 与 `Authentication-Results: ... spf=<verdict>` 头。
+- 每封信写入 `Received:` 与 `Authentication-Results: ... spf=<verdict>; dkim=<verdict>; dmarc=<verdict>` 头，
+  并将 SPF/DKIM/DMARC 判定一并存入消息元数据。
 - 灰名单：首次出现的 `(IP, MAIL FROM, RCPT TO)` 返回 `450`，超过 `greylist_window_secs` 后放行。
 - 超过 `[smtp].max_message_size` 的消息以 `552` 拒收。
 - 超过 `[store].attachment_threshold`（默认 2MB）的附件转存到 `local` 目录或 OSS，元数据中保留引用。
+- `[store].mailbox_quota_bytes`（默认 0 不限）超限时以 `452 4.2.2` 拒收。
 
 ## 提交与 IMAP
 
 `[submission]`（默认 `:587`）只服务已认证用户：`AUTH PLAIN` / `AUTH LOGIN` 校验
 `accounts` 表中的 Argon2 哈希，`MAIL FROM` 必须与登录地址一致（防伪造），随后
-`DATA` 的原始报文（保留客户端 MIME 与签名）直接进入发信队列（`enqueue_raw`）。
+`DATA` 的原始报文（剥除 `Bcc:` 头后保留客户端 MIME 与签名）直接进入发信队列（`enqueue_raw`）。
 直连后端会为原始报文补 `Date`/`Message-ID` 并按需追加 DKIM 签名；DirectMail 后端
 无法透传附件（API 限制），会解析出 subject/text/html 后发送。
 
@@ -116,13 +118,16 @@ anymail --config anymail.toml accounts list
 
 UID 使用 SQLite 消息 id，`UIDVALIDITY` 固定为 1；文件夹以 `<address>/<folder>` 存储，
 落盘为 Maildir++ 目录。与 submission 一样，未配置 TLS 时默认拒绝明文认证
-（`allow_plaintext_auth` 仅供本地测试）。
+（`allow_plaintext_auth` 仅供本地测试）；两者都关闭明文认证且无证书时，`serve` 会拒绝启动。
+登录失败按 `[security]` 计数，窗口期内超过 `max_login_attempts` 后锁定
+`lockout_secs` 秒（submission 返回 `454`，IMAP 返回 `NO [UNAVAILABLE]`）。
 
 ## 发信队列
 
 发信失败按指数退避重试（`base * 2^(n-1)`，上限 `backoff_max_secs`），达到 `max_attempts`
 或遇到不可重试错误（地址非法、DKIM 错误、配置错误、DirectMail 永久拒绝）即标记为 `dead`。
-队列状态持久化在 `[store].db_path` 的 `outbound_queue` 表中。
+死信会向原信封发件人投递 `multipart/report` 退信（DSN）；空发件人、`MAILER-DAEMON`/`postmaster`
+以及自身退信不会再次触发，避免循环。队列状态持久化在 `[store].db_path` 的 `outbound_queue` 表中。
 
 ## DNS 与认证检查清单
 

@@ -184,6 +184,7 @@ fn phase(ctx: &SessionContext, tls_offered: bool) -> SessionContext {
         handler: Arc::clone(&ctx.handler),
         db: Arc::clone(&ctx.db),
         spf: ctx.spf.clone(),
+        auth: ctx.auth.clone(),
     }
 }
 
@@ -235,6 +236,7 @@ mod tests {
             MaildirWriter::new(dir.path()),
             build_attachment_store(&store_cfg).unwrap(),
             store_cfg.attachment_threshold,
+            0,
         ));
         let ctx = Arc::new(SessionContext {
             config: SessionConfig {
@@ -251,6 +253,7 @@ mod tests {
             handler,
             db,
             spf: None,
+            auth: None,
         });
 
         let server = SmtpServer::bind("127.0.0.1:0", ctx, None).await.unwrap();

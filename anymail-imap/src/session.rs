@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use anymail_core::LoginThrottle;
 use anymail_store::{Database, MaildirWriter, ReceivedMessage, StoredMessage};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -54,6 +55,8 @@ pub struct ImapContext {
     pub options: ImapOptions,
     pub db: Arc<Database>,
     pub maildir: Arc<MaildirWriter>,
+    /// Shared failed-login throttle.
+    pub throttle: Arc<LoginThrottle>,
 }
 
 /// How a session ended.
@@ -197,7 +200,7 @@ where
     /// protected by TLS; `greet` is false after a STARTTLS handshake.
     pub async fn run(
         &mut self,
-        _peer: SocketAddr,
+        peer: SocketAddr,
         ctx: &ImapContext,
         encrypted: bool,
         greet: bool,
@@ -276,14 +279,24 @@ where
                         self.tagged_bad(&tag, "LOGIN requires a password").await?;
                         continue;
                     };
-                    match verify(ctx, &username, &password).await? {
-                        true => {
-                            account = Some(username.to_ascii_lowercase());
+                    match verify(ctx, &username, &password, &peer.ip().to_string()).await? {
+                        ImapAuth::Authenticated(user) => {
+                            account = Some(user);
                             self.tagged_ok(&tag, "LOGIN completed").await?;
                         }
-                        false => {
+                        ImapAuth::Invalid => {
                             self.tagged_no(&tag, "[AUTHENTICATIONFAILED] Invalid credentials")
                                 .await?;
+                        }
+                        ImapAuth::Throttled(remaining) => {
+                            self.tagged_no(
+                                &tag,
+                                &format!(
+                                    "[UNAVAILABLE] Too many failed attempts, retry in {} seconds",
+                                    remaining.as_secs().max(1)
+                                ),
+                            )
+                            .await?;
                         }
                     }
                 }
@@ -302,14 +315,27 @@ where
                         .and_then(Token::upper)
                         .unwrap_or_else(|| "PLAIN".into());
                     let initial = args.get(1).and_then(Token::text);
-                    match self.authenticate(&mechanism, initial, ctx).await? {
-                        Some(user) => {
+                    match self
+                        .authenticate(&mechanism, initial, ctx, &peer.ip().to_string())
+                        .await?
+                    {
+                        ImapAuth::Authenticated(user) => {
                             account = Some(user);
                             self.tagged_ok(&tag, "AUTHENTICATE completed").await?;
                         }
-                        None => {
+                        ImapAuth::Invalid => {
                             self.tagged_no(&tag, "[AUTHENTICATIONFAILED] Invalid credentials")
                                 .await?;
+                        }
+                        ImapAuth::Throttled(remaining) => {
+                            self.tagged_no(
+                                &tag,
+                                &format!(
+                                    "[UNAVAILABLE] Too many failed attempts, retry in {} seconds",
+                                    remaining.as_secs().max(1)
+                                ),
+                            )
+                            .await?;
                         }
                     }
                 }
@@ -490,7 +516,8 @@ where
         mechanism: &str,
         initial: Option<String>,
         ctx: &ImapContext,
-    ) -> std::io::Result<Option<String>> {
+        peer_ip: &str,
+    ) -> std::io::Result<ImapAuth> {
         match mechanism {
             "PLAIN" => {
                 let response = match initial {
@@ -499,51 +526,43 @@ where
                 };
                 let decoded = match STANDARD.decode(response.trim()) {
                     Ok(decoded) => decoded,
-                    Err(_) => return Ok(None),
+                    Err(_) => return Ok(ImapAuth::Invalid),
                 };
                 let parts: Vec<&[u8]> = decoded.split(|byte| *byte == 0).collect();
                 let (Some(username), Some(password)) = (
                     parts.len().checked_sub(2).and_then(|i| parts.get(i)),
                     parts.last(),
                 ) else {
-                    return Ok(None);
+                    return Ok(ImapAuth::Invalid);
                 };
                 let (Ok(username), Ok(password)) =
                     (std::str::from_utf8(username), std::str::from_utf8(password))
                 else {
-                    return Ok(None);
+                    return Ok(ImapAuth::Invalid);
                 };
-                if verify(ctx, username, password).await? {
-                    Ok(Some(username.to_ascii_lowercase()))
-                } else {
-                    Ok(None)
-                }
+                verify(ctx, username, password, peer_ip).await
             }
             "LOGIN" => {
                 let username = match initial {
                     Some(value) => match decode_text(&value) {
                         Some(value) => value,
-                        None => return Ok(None),
+                        None => return Ok(ImapAuth::Invalid),
                     },
                     None => {
                         let response = self.continue_auth("VXNlcm5hbWU6").await?;
                         match decode_text(&response) {
                             Some(value) => value,
-                            None => return Ok(None),
+                            None => return Ok(ImapAuth::Invalid),
                         }
                     }
                 };
                 let response = self.continue_auth("UGFzc3dvcmQ6").await?;
                 let Some(password) = decode_text(&response) else {
-                    return Ok(None);
+                    return Ok(ImapAuth::Invalid);
                 };
-                if verify(ctx, &username, &password).await? {
-                    Ok(Some(username.to_ascii_lowercase()))
-                } else {
-                    Ok(None)
-                }
+                verify(ctx, &username, &password, peer_ip).await
             }
-            _ => Ok(None),
+            _ => Ok(ImapAuth::Invalid),
         }
     }
 
@@ -1013,6 +1032,8 @@ where
                     maildir_path: path.to_string_lossy().into_owned(),
                     size: message.size,
                     spf: message.spf.clone(),
+                    dkim: message.dkim.clone(),
+                    dmarc: message.dmarc.clone(),
                     attachments: message.attachments.clone(),
                     received_at: message.received_at,
                 })
@@ -1076,6 +1097,8 @@ where
                 maildir_path: path.to_string_lossy().into_owned(),
                 size: data.len() as u64,
                 spf: None,
+                dkim: None,
+                dmarc: None,
                 attachments: Vec::new(),
                 received_at: Utc::now().timestamp(),
             })
@@ -1122,14 +1145,43 @@ fn capabilities(ctx: &ImapContext) -> String {
     capabilities.join(" ")
 }
 
-async fn verify(ctx: &ImapContext, username: &str, password: &str) -> std::io::Result<bool> {
+/// Result of one authentication attempt.
+enum ImapAuth {
+    /// Credentials are valid; carries the canonical account address.
+    Authenticated(String),
+    /// Credentials are invalid.
+    Invalid,
+    /// The account/IP pair is temporarily locked out.
+    Throttled(Duration),
+}
+
+async fn verify(
+    ctx: &ImapContext,
+    username: &str,
+    password: &str,
+    peer_ip: &str,
+) -> std::io::Result<ImapAuth> {
+    let key = LoginThrottle::key(username, peer_ip);
+    if let Some(remaining) = ctx.throttle.check(&key) {
+        return Ok(ImapAuth::Throttled(remaining));
+    }
     let db = Arc::clone(&ctx.db);
-    let username = username.to_owned();
+    let account = username.to_owned();
+    let verify_user = account.clone();
     let password = password.to_owned();
-    tokio::task::spawn_blocking(move || db.verify_account(&username, &password))
+    let verified = tokio::task::spawn_blocking(move || db.verify_account(&verify_user, &password))
         .await
         .map_err(store_err)?
-        .map_err(store_err)
+        .map_err(store_err)?;
+    if verified {
+        ctx.throttle.record_success(&key);
+        Ok(ImapAuth::Authenticated(account.to_ascii_lowercase()))
+    } else {
+        Ok(match ctx.throttle.record_failure(&key) {
+            Some(remaining) => ImapAuth::Throttled(remaining),
+            None => ImapAuth::Invalid,
+        })
+    }
 }
 
 fn decode_text(encoded: &str) -> Option<String> {
@@ -1769,6 +1821,8 @@ mod tests {
                     maildir_path: path.to_string_lossy().into_owned(),
                     size: raw.len() as u64,
                     spf: None,
+                    dkim: None,
+                    dmarc: None,
                     attachments: Vec::new(),
                     received_at: Utc::now().timestamp(),
                 })
@@ -1785,6 +1839,7 @@ mod tests {
                 },
                 db: Arc::clone(&self.db),
                 maildir: Arc::clone(&self.maildir),
+                throttle: Arc::new(LoginThrottle::default()),
             };
             let (server_io, client_io) = tokio::io::duplex(128 * 1024);
             let (client_read, client_write) = tokio::io::split(client_io);

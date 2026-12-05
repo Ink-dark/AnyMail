@@ -16,6 +16,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anymail_core::queue::OutboundQueue;
+use anymail_core::LoginThrottle;
 use anymail_store::Database;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -61,6 +62,8 @@ pub struct SubmissionContext {
     pub helo_domain: String,
     /// Whether this listener can upgrade to TLS (advertises STARTTLS).
     pub tls_offered: bool,
+    /// Shared failed-login throttle.
+    pub throttle: Arc<LoginThrottle>,
 }
 
 /// How a submission session ended.
@@ -147,7 +150,7 @@ where
     /// protected by TLS (implicit TLS or a completed STARTTLS handshake).
     pub async fn run(
         &mut self,
-        _peer: SocketAddr,
+        peer: SocketAddr,
         ctx: &SubmissionContext,
         encrypted: bool,
         greet: bool,
@@ -229,14 +232,21 @@ where
                         .await?;
                         continue;
                     }
-                    match self.authenticate(rest, ctx).await? {
-                        Some(user) => {
+                    match self.authenticate(rest, ctx, peer.ip().to_string()).await? {
+                        AuthOutcome::Success(user) => {
                             auth_user = Some(user);
                             self.reply("235 2.7.0 Authentication successful").await?;
                         }
-                        None => {
+                        AuthOutcome::Invalid => {
                             self.reply("535 5.7.8 Authentication credentials invalid")
                                 .await?;
+                        }
+                        AuthOutcome::Throttled(remaining) => {
+                            self.reply(&format!(
+                                "454 4.7.0 Too many failed attempts, retry in {} seconds",
+                                remaining.as_secs().max(1)
+                            ))
+                            .await?;
                         }
                     }
                 }
@@ -363,6 +373,9 @@ where
                     let Some(transaction) = tx.take() else {
                         continue;
                     };
+                    // RFC 5322 §3.6.3: Bcc recipients are an envelope concern;
+                    // the header must not be relayed to the recipients.
+                    let data = strip_bcc_headers(&data);
                     match ctx
                         .db
                         .enqueue_raw(&transaction.sender, &transaction.recipients, &data)
@@ -425,7 +438,8 @@ where
         &mut self,
         rest: &str,
         ctx: &SubmissionContext,
-    ) -> std::io::Result<Option<String>> {
+        peer_ip: String,
+    ) -> std::io::Result<AuthOutcome> {
         let mut parts = rest.splitn(2, ' ');
         let mechanism = parts.next().unwrap_or_default().to_ascii_uppercase();
         let initial = parts.next().map(str::trim).filter(|s| !s.is_empty());
@@ -441,32 +455,33 @@ where
                 };
                 let decoded = match STANDARD.decode(response.trim()) {
                     Ok(decoded) => decoded,
-                    Err(_) => return Ok(None),
+                    Err(_) => return Ok(AuthOutcome::Invalid),
                 };
-                self.verify_credentials(&decoded, ctx).await
+                self.verify_credentials(&decoded, ctx, &peer_ip).await
             }
             "LOGIN" => {
                 let username = match initial {
                     Some(value) => match decode_text(value) {
                         Some(value) => value,
-                        None => return Ok(None),
+                        None => return Ok(AuthOutcome::Invalid),
                     },
                     None => {
                         self.reply("334 VXNlcm5hbWU6").await?;
                         match decode_text(&self.read_auth_line().await?) {
                             Some(value) => value,
-                            None => return Ok(None),
+                            None => return Ok(AuthOutcome::Invalid),
                         }
                     }
                 };
                 self.reply("334 UGFzc3dvcmQ6").await?;
                 let password = match decode_text(&self.read_auth_line().await?) {
                     Some(value) => value,
-                    None => return Ok(None),
+                    None => return Ok(AuthOutcome::Invalid),
                 };
-                self.verify_password(&username, &password, ctx).await
+                self.verify_password(&username, &password, ctx, &peer_ip)
+                    .await
             }
-            _ => Ok(None),
+            _ => Ok(AuthOutcome::Invalid),
         }
     }
 
@@ -475,21 +490,22 @@ where
         &self,
         decoded: &[u8],
         ctx: &SubmissionContext,
-    ) -> std::io::Result<Option<String>> {
+        peer_ip: &str,
+    ) -> std::io::Result<AuthOutcome> {
         let parts: Vec<&[u8]> = decoded.split(|byte| *byte == 0).collect();
         let (Some(username), Some(password)) = (
             parts.len().checked_sub(2).and_then(|i| parts.get(i)),
             parts.last(),
         ) else {
-            return Ok(None);
+            return Ok(AuthOutcome::Invalid);
         };
         let Ok(username) = std::str::from_utf8(username) else {
-            return Ok(None);
+            return Ok(AuthOutcome::Invalid);
         };
         let Ok(password) = std::str::from_utf8(password) else {
-            return Ok(None);
+            return Ok(AuthOutcome::Invalid);
         };
-        self.verify_password(username, password, ctx).await
+        self.verify_password(username, password, ctx, peer_ip).await
     }
 
     async fn verify_password(
@@ -497,7 +513,12 @@ where
         username: &str,
         password: &str,
         ctx: &SubmissionContext,
-    ) -> std::io::Result<Option<String>> {
+        peer_ip: &str,
+    ) -> std::io::Result<AuthOutcome> {
+        let key = LoginThrottle::key(username, peer_ip);
+        if let Some(remaining) = ctx.throttle.check(&key) {
+            return Ok(AuthOutcome::Throttled(remaining));
+        }
         let db = Arc::clone(&ctx.db);
         let username = username.to_owned();
         let password = password.to_owned();
@@ -507,7 +528,15 @@ where
                 .await
                 .map_err(std::io::Error::other)?
                 .map_err(std::io::Error::other)?;
-        Ok(verified.then(|| username.to_ascii_lowercase()))
+        if verified {
+            ctx.throttle.record_success(&key);
+            Ok(AuthOutcome::Success(username.to_ascii_lowercase()))
+        } else {
+            Ok(match ctx.throttle.record_failure(&key) {
+                Some(remaining) => AuthOutcome::Throttled(remaining),
+                None => AuthOutcome::Invalid,
+            })
+        }
     }
 
     async fn read_auth_line(&mut self) -> std::io::Result<String> {
@@ -522,6 +551,59 @@ where
             )),
         }
     }
+}
+
+/// Result of one authentication exchange.
+enum AuthOutcome {
+    /// Credentials are valid; carries the canonical account address.
+    Success(String),
+    /// Credentials are invalid.
+    Invalid,
+    /// The account/IP pair is temporarily locked out.
+    Throttled(Duration),
+}
+
+/// Removes every `Bcc:` header field (including folded continuations) from a
+/// raw message. The envelope recipients are unaffected.
+pub(crate) fn strip_bcc_headers(data: &[u8]) -> Vec<u8> {
+    let Some(pos) = find_header_end(data) else {
+        return data.to_vec();
+    };
+    let header_block = &data[..pos];
+    let tail = &data[pos..];
+
+    let mut kept: Vec<&[u8]> = Vec::new();
+    let mut skipping = false;
+    for line in header_block.split(|&byte| byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            // Folded continuation belongs to the preceding field.
+            if !skipping {
+                kept.push(line);
+            }
+            continue;
+        }
+        let is_bcc = line.len() >= 4 && line[..4].eq_ignore_ascii_case(b"Bcc:");
+        skipping = is_bcc;
+        if !is_bcc {
+            kept.push(line);
+        }
+    }
+
+    let mut out = Vec::with_capacity(data.len());
+    for (index, line) in kept.iter().enumerate() {
+        if index > 0 {
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(line);
+    }
+    out.extend_from_slice(tail);
+    out
+}
+
+/// Index of the blank line that terminates the header block.
+fn find_header_end(data: &[u8]) -> Option<usize> {
+    data.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
 /// Whether TLS is available for this session.
@@ -692,6 +774,7 @@ mod tests {
                 db: Arc::clone(&db),
                 helo_domain: "mail.example.com".into(),
                 tls_offered: false,
+                throttle: Arc::new(LoginThrottle::default()),
             };
             let (server_io, client_io) = tokio::io::duplex(64 * 1024);
             let (client_read, client_write) = tokio::io::split(client_io);
@@ -770,6 +853,27 @@ mod tests {
         h.send("QUIT").await;
         h.expect("221").await;
         assert_eq!(h.close().await, SubmissionOutcome::Done);
+    }
+
+    #[tokio::test]
+    async fn failed_logins_lock_the_account() {
+        let mut h = Harness::new(true);
+        h.expect("220").await;
+        h.send("EHLO client.test").await;
+        h.expect("250").await;
+        let bad = STANDARD.encode(b"\0alice@example.com\0wrong-password");
+        for _ in 0..4 {
+            h.send(&format!("AUTH PLAIN {bad}")).await;
+            h.expect("535").await;
+        }
+        // The fifth failure trips the lockout.
+        h.send(&format!("AUTH PLAIN {bad}")).await;
+        h.expect("454").await;
+        // Even valid credentials are refused while locked out.
+        let good = STANDARD.encode(b"\0alice@example.com\0secret-password");
+        h.send(&format!("AUTH PLAIN {good}")).await;
+        h.expect("454").await;
+        drop(h);
     }
 
     #[tokio::test]
@@ -877,6 +981,31 @@ mod tests {
         h.send("MAIL FROM:<alice@example.com>").await;
         h.expect("250").await;
         drop(h);
+    }
+
+    #[test]
+    fn bcc_header_is_stripped_with_folded_continuation() {
+        let raw = concat!(
+            "From: alice@example.com\r\n",
+            "To: bob@remote.org\r\n",
+            "Bcc: hidden@remote.org,\r\n",
+            " second-hidden@remote.org\r\n",
+            "Subject: hello\r\n",
+            "\r\n",
+            "body\r\n",
+        );
+        let stripped = strip_bcc_headers(raw.as_bytes());
+        let text = String::from_utf8(stripped).unwrap();
+        assert!(!text.to_ascii_lowercase().contains("bcc:"));
+        assert!(!text.contains("hidden@remote.org"));
+        assert!(text.contains("To: bob@remote.org\r\n"));
+        assert!(text.contains("Subject: hello\r\n\r\nbody\r\n"));
+    }
+
+    #[test]
+    fn bcc_strip_preserves_message_without_bcc() {
+        let raw = b"From: a@b.org\r\nTo: c@d.org\r\n\r\nbody\r\n";
+        assert_eq!(strip_bcc_headers(raw), raw);
     }
 
     #[tokio::test]

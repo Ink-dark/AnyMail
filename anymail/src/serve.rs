@@ -5,12 +5,12 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use anymail_core::queue::OutboundQueue;
-use anymail_core::{build_sender, AnyMailConfig, QueueWorker};
+use anymail_core::{build_sender, AnyMailConfig, LoginThrottle, QueueWorker};
 use anymail_imap::{ImapContext, ImapOptions, ImapServer};
 use anymail_smtp::server::{tls_acceptor, SmtpServer};
 use anymail_smtp::session::{SessionConfig, SessionContext};
 use anymail_smtp::submission::{SubmissionConfig, SubmissionContext, SubmissionServer};
-use anymail_smtp::{MailHandler, ReceivePolicy, SpfEvaluator};
+use anymail_smtp::{InboundAuth, MailHandler, ReceivePolicy, SpfEvaluator};
 use anymail_store::{build_attachment_store, Database, MaildirWriter};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -56,7 +56,9 @@ pub async fn run(config_path: &Path) -> Result<()> {
         MaildirWriter::new(&config.store.maildir),
         attachments,
         config.store.attachment_threshold,
+        config.store.mailbox_quota_bytes,
     ));
+    let throttle = Arc::new(LoginThrottle::from_config(&config.security));
 
     let spf = match SpfEvaluator::new() {
         Ok(evaluator) => Some(Arc::new(evaluator)),
@@ -76,6 +78,26 @@ pub async fn run(config_path: &Path) -> Result<()> {
             None
         }
     };
+    // Refuse to start an authenticated listener that can never authenticate:
+    // without TLS and without an explicit plaintext-auth opt-in every AUTH
+    // attempt would be rejected.
+    if tls.is_none()
+        && (!config.submission.allow_plaintext_auth || !config.imap.allow_plaintext_auth)
+    {
+        anyhow::bail!(
+            "no TLS certificate configured ([smtp].tls_cert/tls_key): submission/IMAP would \
+             reject every authentication attempt. Configure TLS or set \
+             allow_plaintext_auth = true for local testing."
+        );
+    }
+
+    let auth = match InboundAuth::new() {
+        Ok(auth) => Some(Arc::new(auth)),
+        Err(err) => {
+            tracing::warn!(error = %err, "DKIM/DMARC verification disabled");
+            None
+        }
+    };
 
     let policy = Arc::new(ReceivePolicy::new(
         config.smtp.clone(),
@@ -89,13 +111,18 @@ pub async fn run(config_path: &Path) -> Result<()> {
         handler,
         db: Arc::clone(&db),
         spf,
+        auth,
     });
 
     let sender = build_sender(&config).context("building the send backend")?;
+    let mut queue_config = config.queue.clone();
+    if queue_config.bounce_from.is_none() {
+        queue_config.bounce_from = Some(format!("MAILER-DAEMON@{}", config.server.helo_domain));
+    }
     let worker = Arc::new(QueueWorker::new(
         Arc::clone(&db),
         Arc::new(sender),
-        config.queue.clone(),
+        queue_config,
     ));
     let metrics = Metrics::new().context("initialising metrics")?;
 
@@ -107,6 +134,7 @@ pub async fn run(config_path: &Path) -> Result<()> {
         db: Arc::clone(&db),
         helo_domain: config.server.helo_domain.clone(),
         tls_offered: tls.is_some(),
+        throttle: Arc::clone(&throttle),
     });
     let imap_ctx = Arc::new(ImapContext {
         options: ImapOptions {
@@ -117,13 +145,8 @@ pub async fn run(config_path: &Path) -> Result<()> {
         },
         db: Arc::clone(&db),
         maildir: imap_maildir,
+        throttle,
     });
-    if tls.is_none() {
-        tracing::warn!(
-            "no TLS certificate configured: submission and IMAP only work if \
-             allow_plaintext_auth is enabled (not recommended)"
-        );
-    }
 
     let smtp = SmtpServer::bind(&config.server.listen, session_ctx, tls.clone())
         .await

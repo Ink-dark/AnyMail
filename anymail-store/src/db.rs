@@ -41,6 +41,10 @@ pub struct ReceivedMessage {
     pub size: u64,
     /// SPF verdict written by the receiving SMTP server (`pass`, `fail`, …).
     pub spf: Option<String>,
+    /// DKIM verdict (`pass`, `fail`, …) when evaluated.
+    pub dkim: Option<String>,
+    /// DMARC verdict (`pass`, `fail`, …) when evaluated.
+    pub dmarc: Option<String>,
     pub attachments: Vec<AttachmentRef>,
     pub received_at: i64,
 }
@@ -56,6 +60,8 @@ pub struct StoredMessage {
     pub maildir_path: String,
     pub size: u64,
     pub spf: Option<String>,
+    pub dkim: Option<String>,
+    pub dmarc: Option<String>,
     pub attachments: Vec<AttachmentRef>,
     pub received_at: i64,
 }
@@ -130,6 +136,8 @@ impl Database {
                 maildir_path TEXT    NOT NULL,
                 size         INTEGER NOT NULL,
                 spf          TEXT,
+                dkim         TEXT,
+                dmarc        TEXT,
                 attachments  TEXT    NOT NULL DEFAULT '[]',
                 received_at  INTEGER NOT NULL
             );
@@ -176,6 +184,11 @@ impl Database {
             );
             "#,
         )?;
+        // Additive migrations for databases created before the columns
+        // existed. `ALTER TABLE ... ADD COLUMN` is not idempotent, so check
+        // the current schema first.
+        ensure_column(&conn, "messages", "dkim", "TEXT")?;
+        ensure_column(&conn, "messages", "dmarc", "TEXT")?;
         Ok(())
     }
 
@@ -224,8 +237,9 @@ impl Database {
         let conn = self.lock();
         conn.execute(
             "INSERT INTO messages
-                 (mailbox, sender, subject, message_id, maildir_path, size, spf, attachments, received_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 (mailbox, sender, subject, message_id, maildir_path, size, spf, dkim, dmarc,
+                  attachments, received_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 msg.mailbox,
                 msg.sender,
@@ -234,6 +248,8 @@ impl Database {
                 msg.maildir_path,
                 msg.size as i64,
                 msg.spf,
+                msg.dkim,
+                msg.dmarc,
                 attachments,
                 msg.received_at,
             ],
@@ -246,8 +262,8 @@ impl Database {
         let conn = self.lock();
         let msg = conn
             .query_row(
-                "SELECT id, mailbox, sender, subject, message_id, maildir_path, size, spf,
-                        attachments, received_at
+                "SELECT id, mailbox, sender, subject, message_id, maildir_path, size, spf, dkim,
+                        dmarc, attachments, received_at
                  FROM messages WHERE id = ?1",
                 params![id],
                 row_to_message,
@@ -260,7 +276,7 @@ impl Database {
     pub fn list_mailbox(&self, mailbox: &str, limit: usize) -> StoreResult<Vec<StoredMessage>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, mailbox, sender, subject, message_id, maildir_path, size, spf,
+            "SELECT id, mailbox, sender, subject, message_id, maildir_path, size, spf, dkim, dmarc,
                     attachments, received_at
              FROM messages WHERE mailbox = ?1
              ORDER BY received_at DESC, id DESC LIMIT ?2",
@@ -278,7 +294,7 @@ impl Database {
     pub fn list_mailbox_by_uid(&self, mailbox: &str) -> StoreResult<Vec<StoredMessage>> {
         let conn = self.lock();
         let mut stmt = conn.prepare(
-            "SELECT id, mailbox, sender, subject, message_id, maildir_path, size, spf,
+            "SELECT id, mailbox, sender, subject, message_id, maildir_path, size, spf, dkim, dmarc,
                     attachments, received_at
              FROM messages WHERE mailbox = ?1
              ORDER BY id ASC",
@@ -289,6 +305,17 @@ impl Database {
             out.push(row??);
         }
         Ok(out)
+    }
+
+    /// Total bytes stored for a mailbox (quota accounting).
+    pub fn mailbox_usage(&self, mailbox: &str) -> StoreResult<u64> {
+        let conn = self.lock();
+        let total: i64 = conn.query_row(
+            "SELECT COALESCE(SUM(size), 0) FROM messages WHERE mailbox = ?1",
+            params![mailbox],
+            |row| row.get(0),
+        )?;
+        Ok(total.max(0) as u64)
     }
 
     /// IMAP `STATUS` counters for a mailbox.
@@ -350,8 +377,8 @@ impl Database {
         let tx = conn.transaction()?;
         let message = tx
             .query_row(
-                "SELECT id, mailbox, sender, subject, message_id, maildir_path, size, spf,
-                        attachments, received_at
+                "SELECT id, mailbox, sender, subject, message_id, maildir_path, size, spf, dkim,
+                        dmarc, attachments, received_at
                  FROM messages WHERE id = ?1",
                 params![message_id],
                 row_to_message,
@@ -627,8 +654,23 @@ impl Database {
     }
 }
 
+/// Adds a column when the table does not already have it.
+fn ensure_column(conn: &Connection, table: &str, column: &str, kind: &str) -> StoreResult<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing: Vec<String> = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    if !existing.iter().any(|name| name == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {kind}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn row_to_message(row: &Row<'_>) -> rusqlite::Result<StoreResult<StoredMessage>> {
-    let attachments_raw: String = row.get(8)?;
+    let attachments_raw: String = row.get(10)?;
     let attachments = match serde_json::from_str::<Vec<AttachmentRef>>(&attachments_raw) {
         Ok(list) => list,
         Err(e) => return Ok(Err(StoreError::Serde(e))),
@@ -642,8 +684,10 @@ fn row_to_message(row: &Row<'_>) -> rusqlite::Result<StoreResult<StoredMessage>>
         maildir_path: row.get(5)?,
         size: row.get::<_, i64>(6)? as u64,
         spf: row.get(7)?,
+        dkim: row.get(8)?,
+        dmarc: row.get(9)?,
         attachments,
-        received_at: row.get(9)?,
+        received_at: row.get(11)?,
     }))
 }
 
@@ -810,6 +854,8 @@ mod tests {
                 maildir_path: "/var/mail/example.com/alice/new/1".into(),
                 size: 1234,
                 spf: Some("pass".into()),
+                dkim: Some("pass".into()),
+                dmarc: None,
                 attachments: vec![AttachmentRef {
                     filename: "a.txt".into(),
                     content_type: "text/plain".into(),
@@ -888,6 +934,8 @@ mod tests {
                 maildir_path: "/tmp/1".into(),
                 size: 10,
                 spf: None,
+                dkim: None,
+                dmarc: None,
                 attachments: Vec::new(),
                 received_at: now(),
             })
@@ -901,6 +949,8 @@ mod tests {
                 maildir_path: "/tmp/2".into(),
                 size: 20,
                 spf: None,
+                dkim: None,
+                dmarc: None,
                 attachments: Vec::new(),
                 received_at: now(),
             })

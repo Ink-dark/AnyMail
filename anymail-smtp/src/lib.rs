@@ -15,11 +15,13 @@
 //! * accepted messages are handed to [`MailHandler`], which writes them to
 //!   the maildir and records metadata (FR-R5).
 
+pub mod auth;
 pub mod server;
 pub mod session;
 pub mod spf;
 pub mod submission;
 
+pub use auth::{AuthVerdicts, InboundAuth};
 pub use server::{tls_acceptor, SmtpServer, TlsError};
 pub use session::{SessionConfig, SessionContext, SessionOutcome};
 pub use spf::{SpfEvaluator, SpfVerdict};
@@ -49,6 +51,10 @@ pub struct IncomingMessage {
     pub helo: String,
     /// SPF verdict (`pass`, `fail`, `none`, …) or `unknown`.
     pub spf: String,
+    /// DKIM verdict (`pass`, `fail`, `none`, …).
+    pub dkim: String,
+    /// DMARC verdict (`pass`, `fail`, `none`, …).
+    pub dmarc: String,
     pub received_at: i64,
 }
 
@@ -58,6 +64,8 @@ pub struct IncomingMessage {
 pub enum HandlerError {
     #[error("local mailbox {0} does not exist")]
     UnknownMailbox(String),
+    #[error("mailbox {0} is over quota")]
+    QuotaExceeded(String),
     #[error("storage failure: {0}")]
     Storage(String),
 }
@@ -68,6 +76,7 @@ pub struct MailHandler {
     maildir: MaildirWriter,
     attachments: Arc<dyn AttachmentStore>,
     attachment_threshold: u64,
+    mailbox_quota_bytes: u64,
 }
 
 impl MailHandler {
@@ -78,12 +87,14 @@ impl MailHandler {
         maildir: MaildirWriter,
         attachments: Arc<dyn AttachmentStore>,
         attachment_threshold: u64,
+        mailbox_quota_bytes: u64,
     ) -> Self {
         Self {
             db,
             maildir,
             attachments,
             attachment_threshold,
+            mailbox_quota_bytes,
         }
     }
 
@@ -110,6 +121,19 @@ impl MailHandler {
             .and_then(|m| m.subject().map(str::to_owned))
             .unwrap_or_default();
 
+        if self.mailbox_quota_bytes > 0 {
+            for recipient in &msg.recipients {
+                let mailbox = recipient.to_ascii_lowercase();
+                let usage = self
+                    .db
+                    .mailbox_usage(&mailbox)
+                    .map_err(|e| HandlerError::Storage(e.to_string()))?;
+                if usage.saturating_add(raw.len() as u64) > self.mailbox_quota_bytes {
+                    return Err(HandlerError::QuotaExceeded(mailbox));
+                }
+            }
+        }
+
         let mut ids = Vec::with_capacity(msg.recipients.len());
         for recipient in &msg.recipients {
             let path = self
@@ -128,6 +152,8 @@ impl MailHandler {
                     maildir_path: path.to_string_lossy().into_owned(),
                     size: raw.len() as u64,
                     spf: Some(msg.spf.clone()),
+                    dkim: Some(msg.dkim.clone()),
+                    dmarc: Some(msg.dmarc.clone()),
                     attachments: attachments.clone(),
                     received_at: msg.received_at,
                 })

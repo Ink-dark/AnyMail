@@ -37,7 +37,8 @@ greylist_window_secs = 300
 # 认证用户提交邮件的端口（RFC 6409）；复用 [smtp] 的 TLS 证书
 listen = "0.0.0.0:587"
 max_message_size = 26214400
-# 生产环境保持 false：未加密连接拒绝 AUTH
+# 生产环境保持 false：未加密连接拒绝 AUTH。
+# 未配置 TLS 且此处（或 [imap].allow_plaintext_auth）为 false 时，serve 会拒绝启动。
 allow_plaintext_auth = false
 
 [imap]
@@ -56,6 +57,8 @@ attachment_threshold = 2097152
 attachment_store = "local"          # local | oss
 # oss_bucket = "anymail-attachments"
 # oss_region = "oss-cn-hangzhou"
+# 单邮箱配额（字节）；0 表示不限制
+mailbox_quota_bytes = 0
 
 [queue]
 max_attempts = 8
@@ -63,6 +66,14 @@ backoff_base_secs = 60
 backoff_max_secs = 43200
 poll_interval_secs = 10
 batch_size = 16
+# 退信（DSN）信封发件人；留空则使用 MAILER-DAEMON@<helo_domain>
+# bounce_from = "MAILER-DAEMON@yourdomain.com"
+
+[security]
+# 登录失败限流：窗口期内失败 max_login_attempts 次后锁定 lockout_secs 秒
+max_login_attempts = 5
+login_window_secs = 300
+lockout_secs = 900
 
 [metrics]
 listen = "0.0.0.0:9100"

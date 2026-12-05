@@ -13,7 +13,10 @@ use std::time::Duration;
 use anymail_store::{Database, GreylistDecision};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use crate::{IncomingMessage, MailHandler, ReceivePolicy, SpfEvaluator, SpfVerdict};
+use crate::{
+    AuthVerdicts, HandlerError, IncomingMessage, MailHandler, ReceivePolicy, SpfEvaluator,
+    SpfVerdict,
+};
 
 /// Maximum length of a command line we accept (RFC 5321 requires at least
 /// 512; real clients send longer AUTH-free lines rarely, so be lenient).
@@ -45,6 +48,8 @@ pub struct SessionContext {
     pub db: Arc<Database>,
     /// `None` disables SPF evaluation (verdict recorded as `unknown`).
     pub spf: Option<Arc<SpfEvaluator>>,
+    /// `None` disables DKIM/DMARC verification.
+    pub auth: Option<Arc<crate::InboundAuth>>,
 }
 
 /// A framed SMTP connection.
@@ -400,11 +405,25 @@ where
                     let Some(transaction) = tx.take() else {
                         continue;
                     };
+                    // DKIM/DMARC need the complete message, so they run here
+                    // (SPF was already evaluated from MAIL FROM).
+                    let verdicts = match &ctx.auth {
+                        Some(auth) => {
+                            auth.evaluate(
+                                &data,
+                                &transaction.sender,
+                                transaction.spf.as_str(),
+                                &policy.helo_domain,
+                            )
+                            .await
+                        }
+                        None => AuthVerdicts::spf_only(transaction.spf.as_str()),
+                    };
                     let raw = decorate_message(
                         &policy.helo_domain,
                         peer,
                         helo.as_deref().unwrap_or("unknown"),
-                        transaction.spf.as_str(),
+                        &verdicts,
                         &transaction.sender,
                         &transaction.recipients[0],
                         &data,
@@ -415,7 +434,9 @@ where
                         data: raw,
                         peer_ip: peer.ip().to_string(),
                         helo: helo.clone().unwrap_or_default(),
-                        spf: transaction.spf.as_str().to_string(),
+                        spf: verdicts.spf.clone(),
+                        dkim: verdicts.dkim.clone(),
+                        dmarc: verdicts.dmarc.clone(),
                         received_at: chrono::Utc::now().timestamp(),
                     };
                     match ctx.handler.deliver(incoming).await {
@@ -423,6 +444,10 @@ where
                             let first = ids.first().copied().unwrap_or_default();
                             self.reply(&format!("250 2.0.0 Ok: queued as {first}"))
                                 .await?;
+                        }
+                        Err(HandlerError::QuotaExceeded(mailbox)) => {
+                            tracing::warn!(%mailbox, "rejecting message: mailbox over quota");
+                            self.reply("452 4.2.2 Mailbox full, over quota").await?;
                         }
                         Err(err) => {
                             tracing::error!(error = %err, "message delivery failed");
@@ -569,7 +594,7 @@ fn decorate_message(
     helo_domain: &str,
     peer: SocketAddr,
     client_helo: &str,
-    spf: &str,
+    verdicts: &AuthVerdicts,
     sender: &str,
     first_recipient: &str,
     data: &[u8],
@@ -589,8 +614,11 @@ fn decorate_message(
 
     let headers = format!(
         "Received: from {client_helo} ([{}]) by {helo_domain} with ESMTP id {id} for <{first_recipient}>; {date}\r\n\
-         Authentication-Results: {helo_domain}; spf={spf} smtp.mailfrom={identity}\r\n",
-        peer.ip()
+         Authentication-Results: {helo_domain}; spf={} smtp.mailfrom={identity}; dkim={}; dmarc={}\r\n",
+        peer.ip(),
+        verdicts.spf,
+        verdicts.dkim,
+        verdicts.dmarc,
     );
 
     let mut out = Vec::with_capacity(headers.len() + data.len());
@@ -645,6 +673,7 @@ mod tests {
                 MaildirWriter::new(self.dir.path()),
                 attachments,
                 2 * 1024 * 1024,
+                0,
             ));
             let ctx = SessionContext {
                 config: SessionConfig {
@@ -654,6 +683,7 @@ mod tests {
                 handler,
                 db: Arc::clone(&self.db),
                 spf: None,
+                auth: None,
             };
 
             let (server_io, client_io) = tokio::io::duplex(64 * 1024);

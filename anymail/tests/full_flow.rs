@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use anymail_core::config::{QueueConfig, SmtpConfig, StoreConfig};
 use anymail_core::queue::{MailTransport, OutboundQueue, QueuePayload, QueueStats, QueueWorker};
-use anymail_core::{Mail, Receipt};
+use anymail_core::{LoginThrottle, Mail, Receipt};
 use anymail_imap::{ImapContext, ImapOptions, ImapServer};
 use anymail_send::SendError;
 use anymail_smtp::server::{tls_acceptor, SmtpServer};
@@ -139,6 +139,7 @@ fn session_context(
         MaildirWriter::new(dir),
         attachments,
         store_cfg.attachment_threshold,
+        0,
     ));
     Arc::new(SessionContext {
         config: SessionConfig {
@@ -148,6 +149,7 @@ fn session_context(
         handler,
         db,
         spf: None,
+        auth: None,
     })
 }
 
@@ -276,6 +278,7 @@ fn queue_cfg() -> QueueConfig {
         backoff_max_secs: 1,
         poll_interval_secs: 1,
         batch_size: 8,
+        bounce_from: None,
     }
 }
 
@@ -395,7 +398,8 @@ async fn queue_retries_with_backoff_then_marks_dead() {
     assert_eq!(second.dead, 1);
     assert_eq!(second.retried, 0);
     let stats = db.stats().await.unwrap();
-    assert_eq!(stats.pending, 0);
+    // The failed message is dead and a bounce back to the sender is pending.
+    assert_eq!(stats.pending, 1);
     assert_eq!(stats.dead, 1);
     assert_eq!(transport.attempts.load(Ordering::Relaxed), 2);
 }
@@ -494,6 +498,7 @@ async fn submission_queues_raw_message_then_worker_delivers_it() {
         db: Arc::clone(&db),
         helo_domain: "mail.example.com".into(),
         tls_offered: false,
+        throttle: Arc::new(LoginThrottle::default()),
     });
     let server = SubmissionServer::bind("127.0.0.1:0", ctx, None)
         .await
@@ -629,6 +634,8 @@ async fn imap_serves_inbox_over_tcp() {
         maildir_path: path.to_string_lossy().into_owned(),
         size: raw.len() as u64,
         spf: None,
+        dkim: None,
+        dmarc: None,
         attachments: Vec::new(),
         received_at: chrono::Utc::now().timestamp(),
     })
@@ -643,6 +650,7 @@ async fn imap_serves_inbox_over_tcp() {
         },
         db: Arc::clone(&db),
         maildir,
+        throttle: Arc::new(LoginThrottle::default()),
     });
     let server = ImapServer::bind("127.0.0.1:0", ctx, None).await.unwrap();
     let addr = server.local_addr().unwrap();

@@ -8,15 +8,18 @@ pub mod backoff;
 pub mod config;
 pub mod queue;
 pub mod sender;
+pub mod throttle;
 
 pub use config::{
     AnyMailConfig, ConfigError, DirectMailSection, DirectSection, ImapConfig, MetricsConfig,
-    QueueConfig, SendBackend, SendConfig, ServerConfig, SmtpConfig, StoreConfig, SubmissionConfig,
+    QueueConfig, SecurityConfig, SendBackend, SendConfig, ServerConfig, SmtpConfig, StoreConfig,
+    SubmissionConfig,
 };
 pub use queue::{
     OutboundQueue, QueueError, QueueItem, QueuePayload, QueueStats, QueueStatus, QueueWorker,
 };
 pub use sender::build_sender;
+pub use throttle::LoginThrottle;
 
 // Re-exported so storage/orchestration crates do not need to name the send
 // backend crate directly (keeping the backend choice encapsulated here).

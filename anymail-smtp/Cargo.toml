@@ -20,6 +20,7 @@ tokio-rustls = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 viaspf = { workspace = true }
+mail-auth = { workspace = true }
 async-trait = "0.1"
 hickory-resolver = { workspace = true }
 chrono = { workspace = true }

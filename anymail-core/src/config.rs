@@ -19,6 +19,7 @@ pub struct AnyMailConfig {
     pub store: StoreConfig,
     pub queue: QueueConfig,
     pub metrics: MetricsConfig,
+    pub security: SecurityConfig,
 }
 
 impl AnyMailConfig {
@@ -132,6 +133,21 @@ impl AnyMailConfig {
         if self.queue.backoff_max_secs < self.queue.backoff_base_secs {
             return Err(ConfigError::Semantic(
                 "[queue].backoff_max_secs must be >= backoff_base_secs".into(),
+            ));
+        }
+        if self.security.max_login_attempts == 0 {
+            return Err(ConfigError::Semantic(
+                "[security].max_login_attempts must be > 0".into(),
+            ));
+        }
+        if self.security.login_window_secs == 0 {
+            return Err(ConfigError::Semantic(
+                "[security].login_window_secs must be > 0".into(),
+            ));
+        }
+        if self.security.lockout_secs == 0 {
+            return Err(ConfigError::Semantic(
+                "[security].lockout_secs must be > 0".into(),
             ));
         }
         Ok(())
@@ -359,6 +375,8 @@ pub struct StoreConfig {
     pub oss_region: Option<String>,
     /// OSS endpoint override.
     pub oss_endpoint: Option<String>,
+    /// Per-mailbox quota in bytes; `0` disables quota enforcement.
+    pub mailbox_quota_bytes: u64,
 }
 
 impl Default for StoreConfig {
@@ -371,6 +389,7 @@ impl Default for StoreConfig {
             oss_bucket: None,
             oss_region: None,
             oss_endpoint: None,
+            mailbox_quota_bytes: 0,
         }
     }
 }
@@ -390,6 +409,9 @@ pub struct QueueConfig {
     pub poll_interval_secs: u64,
     /// Maximum messages claimed per scan.
     pub batch_size: usize,
+    /// Envelope sender used for delivery status notifications (bounces).
+    /// When unset the service uses `MAILER-DAEMON@<helo_domain>`.
+    pub bounce_from: Option<String>,
 }
 
 impl Default for QueueConfig {
@@ -400,6 +422,29 @@ impl Default for QueueConfig {
             backoff_max_secs: 12 * 3600,
             poll_interval_secs: 10,
             batch_size: 16,
+            bounce_from: None,
+        }
+    }
+}
+
+/// `[security]` — authentication hardening.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SecurityConfig {
+    /// Failed logins allowed per `login_window_secs` before a lockout.
+    pub max_login_attempts: u32,
+    /// Window over which failed logins are counted.
+    pub login_window_secs: u64,
+    /// How long an account/IP pair stays locked after too many failures.
+    pub lockout_secs: u64,
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            max_login_attempts: 5,
+            login_window_secs: 300,
+            lockout_secs: 900,
         }
     }
 }

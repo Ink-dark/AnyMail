@@ -309,6 +309,102 @@ pub fn failure_action(attempts_made: u32, retryable: bool, cfg: &QueueConfig) ->
     ))
 }
 
+/// A delivery status notification ready to enqueue.
+#[derive(Debug, Clone)]
+pub struct Bounce {
+    /// Envelope sender (always `MAILER-DAEMON` or configured).
+    pub from: String,
+    /// Envelope recipients (the original sender).
+    pub to: Vec<String>,
+    /// RFC 5322 message bytes.
+    pub data: Vec<u8>,
+}
+
+/// Builds a multipart/report DSN for a message that failed permanently.
+///
+/// Returns `None` for null senders, bounce senders and auto-generated
+/// addresses so a failing bounce can never loop.
+pub fn build_dsn(
+    payload: &QueuePayload,
+    diagnostic: &str,
+    bounce_from: Option<&str>,
+) -> Option<Bounce> {
+    let sender = payload.envelope_from();
+    let (local, domain) = sender.rsplit_once('@')?;
+    if local.is_empty() || domain.is_empty() {
+        return None;
+    }
+    let from = bounce_from
+        .filter(|address| address.contains('@'))
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("MAILER-DAEMON@{domain}"));
+    if sender.eq_ignore_ascii_case(&from) {
+        return None;
+    }
+    if local.eq_ignore_ascii_case("mailer-daemon") || local.eq_ignore_ascii_case("postmaster") {
+        return None;
+    }
+
+    let now = chrono::Utc::now();
+    let stamp = now.timestamp_nanos_opt().unwrap_or_default();
+    let boundary = format!("anymail-dsn-{stamp:x}-{}", std::process::id());
+    let diagnostic = sanitize_header_value(diagnostic);
+    let date = now.to_rfc2822();
+
+    let mut status = String::new();
+    status.push_str(&format!("Reporting-MTA: dns; {domain}\r\n"));
+    status.push_str(&format!("Arrival-Date: {date}\r\n"));
+    for recipient in payload.recipients() {
+        status.push_str("\r\n");
+        status.push_str(&format!("Final-Recipient: rfc822; {recipient}\r\n"));
+        status.push_str("Action: failed\r\n");
+        status.push_str("Status: 5.0.0\r\n");
+        status.push_str(&format!("Diagnostic-Code: X-AnyMail; {diagnostic}\r\n"));
+    }
+
+    let text = format!(
+        "This is the mail system at host {domain}.\r\n\r\n\
+         Your message could not be delivered to one or more recipients.\r\n\
+         The following error was reported:\r\n\r\n{diagnostic}\r\n"
+    );
+
+    let message = format!(
+        "From: {from}\r\n\
+         To: {sender}\r\n\
+         Subject: Delivery Status Notification (Failure)\r\n\
+         Date: {date}\r\n\
+         Message-ID: <dsn-{stamp:x}-{}@{domain}>\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/report; report-type=delivery-status; boundary=\"{boundary}\"\r\n\
+         \r\n\
+         --{boundary}\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         \r\n\
+         {text}\r\n\
+         --{boundary}\r\n\
+         Content-Type: message/delivery-status\r\n\
+         \r\n\
+         {status}\r\n\
+         --{boundary}--\r\n",
+        std::process::id()
+    );
+
+    Some(Bounce {
+        from,
+        to: vec![sender.to_owned()],
+        data: message.into_bytes(),
+    })
+}
+
+/// Removes CR/LF so a diagnostic string cannot inject headers.
+fn sanitize_header_value(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .take(500)
+        .collect()
+}
+
 /// Counters published as Prometheus metrics.
 #[derive(Debug, Default)]
 pub struct QueueCounters {
@@ -420,7 +516,30 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
                                 error = %err,
                                 "delivery failed permanently"
                             );
-                            self.queue.mark_dead(id, &err.to_string()).await?;
+                            let diagnostic = err.to_string();
+                            self.queue.mark_dead(id, &diagnostic).await?;
+                            if let Some(bounce) = build_dsn(
+                                &item.payload,
+                                &diagnostic,
+                                self.cfg.bounce_from.as_deref(),
+                            ) {
+                                match self
+                                    .queue
+                                    .enqueue_raw(&bounce.from, &bounce.to, &bounce.data)
+                                    .await
+                                {
+                                    Ok(bounce_id) => tracing::info!(
+                                        queue_id = id,
+                                        bounce_id,
+                                        "queued delivery status notification"
+                                    ),
+                                    Err(bounce_err) => tracing::error!(
+                                        queue_id = id,
+                                        error = %bounce_err,
+                                        "failed to queue bounce"
+                                    ),
+                                }
+                            }
                             self.counters.dead.fetch_add(1, Ordering::Relaxed);
                             outcome.dead += 1;
                         }
@@ -467,6 +586,7 @@ mod tests {
             backoff_max_secs: 600,
             poll_interval_secs: 1,
             batch_size: 4,
+            bounce_from: None,
         }
     }
 
@@ -753,6 +873,64 @@ mod tests {
         assert!(queue.retried.lock().unwrap().is_empty());
         assert_eq!(*queue.dead.lock().unwrap(), vec![3]);
         assert_eq!(worker.counters().dead.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn dsn_is_built_for_failed_mail() {
+        let payload = QueuePayload::Raw {
+            from: "alice@example.com".into(),
+            to: vec!["bob@remote.org".into()],
+            data: b"Subject: hi\r\n\r\nbody\r\n".to_vec(),
+        };
+        let bounce = build_dsn(&payload, "550 5.1.1 user unknown", None).expect("dsn");
+        assert_eq!(bounce.from, "MAILER-DAEMON@example.com");
+        assert_eq!(bounce.to, vec!["alice@example.com".to_string()]);
+        let text = String::from_utf8(bounce.data).unwrap();
+        assert!(text.contains("multipart/report"));
+        assert!(text.contains("Final-Recipient: rfc822; bob@remote.org"));
+        assert!(text.contains("Diagnostic-Code: X-AnyMail; 550 5.1.1 user unknown"));
+        assert!(text.contains("To: alice@example.com"));
+    }
+
+    #[test]
+    fn dsn_uses_configured_sender_and_blocks_loops() {
+        let payload = QueuePayload::Mail(Mail {
+            from: "alice@example.com".into(),
+            from_alias: None,
+            to: vec!["bob@remote.org".into()],
+            subject: "hi".into(),
+            text: Some("body".into()),
+            html: None,
+        });
+        let bounce = build_dsn(&payload, "boom", Some("bounces@example.com")).expect("dsn");
+        assert_eq!(bounce.from, "bounces@example.com");
+
+        let null_sender = QueuePayload::Raw {
+            from: String::new(),
+            to: vec!["bob@remote.org".into()],
+            data: Vec::new(),
+        };
+        assert!(build_dsn(&null_sender, "boom", None).is_none());
+
+        let daemon = QueuePayload::Raw {
+            from: "MAILER-DAEMON@example.com".into(),
+            to: vec!["bob@remote.org".into()],
+            data: Vec::new(),
+        };
+        assert!(build_dsn(&daemon, "boom", None).is_none());
+    }
+
+    #[test]
+    fn dsn_diagnostic_cannot_inject_headers() {
+        let payload = QueuePayload::Raw {
+            from: "alice@example.com".into(),
+            to: vec!["bob@remote.org".into()],
+            data: Vec::new(),
+        };
+        let bounce = build_dsn(&payload, "bad\r\nX-Evil: yes", None).expect("dsn");
+        let text = String::from_utf8(bounce.data).unwrap();
+        // The line break was flattened, so no injected header appears.
+        assert!(!text.contains("\r\nX-Evil: yes"));
     }
 
     #[tokio::test]
