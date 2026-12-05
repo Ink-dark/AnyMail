@@ -894,12 +894,10 @@ mod tests {
         }
         #[cfg(feature = "backend-directmail")]
         {
-            SendError::Dm(aliyun_dm::DmError::Api {
-                http_status: 500,
-                code: Some("Throttling".into()),
+            SendError::Dm {
+                status: Some(500),
                 message: "slow down".into(),
-                request_id: None,
-            })
+            }
         }
     }
 

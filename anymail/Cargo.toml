@@ -60,5 +60,3 @@ tempfile = "3"
 rcgen = "0.13"
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
-# Building a retryable DirectMail error in the queue tests.
-aliyun-dm = { workspace = true }
