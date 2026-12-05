@@ -2,6 +2,7 @@
 name = "anymail-store"
 description = "Storage layer for AnyMail: Maildir, SQLite metadata, attachment offload"
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

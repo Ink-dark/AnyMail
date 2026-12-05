@@ -2,6 +2,7 @@
 name = "anymail-imap"
 description = "IMAP4rev1 subset for AnyMail: authenticated mailbox access over STARTTLS / implicit TLS"
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

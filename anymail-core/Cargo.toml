@@ -2,6 +2,7 @@
 name = "anymail-core"
 description = "Orchestration for AnyMail: configuration, outbound queue with exponential backoff"
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

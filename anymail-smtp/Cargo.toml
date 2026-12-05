@@ -2,6 +2,7 @@
 name = "anymail-smtp"
 description = "SMTP receiving server for AnyMail: RFC 5321 state machine, STARTTLS, SPF, anti-open-relay"
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

@@ -2,6 +2,7 @@
 name = "anymail"
 description = "AnyMail: a self-hosted mail service with direct MX delivery or Aliyun DirectMail relay"
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 repository.workspace = true

@@ -2,6 +2,7 @@
 name = "anymail-send"
 description = "Outbound mail backends for AnyMail: compile-time choice of direct SMTP delivery or Aliyun DirectMail"
 version.workspace = true
+publish = false
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
