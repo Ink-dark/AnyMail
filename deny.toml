@@ -79,6 +79,8 @@ allow = ["GPL-3.0-or-later"]
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+# Workspace/path dependencies are internal and intentionally versionless.
+allow-wildcard-paths = true
 deny = []
 
 [sources]
