@@ -11,6 +11,9 @@ backend = "direct"
 [send.direct]
 dkim_selector = "default"
 dkim_key_path = "/etc/anymail/dkim.key"
+# 强制出站 STARTTLS：MX 不支持或握手失败时中止本次投递（重试/退信），
+# 绝不明文降级。仅在受控测试环境中才应设为 false。
+require_tls = true
 # 可选：d= 域名覆盖，默认取 From 域
 # dkim_domain = "yourdomain.com"
 # IP 预热期建议调低

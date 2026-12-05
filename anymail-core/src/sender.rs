@@ -20,6 +20,7 @@ pub fn build_sender(config: &AnyMailConfig) -> Result<Sender, SendError> {
             dkim_selector: direct.dkim_selector.clone(),
             dkim_key_path: direct.dkim_key_path.clone(),
             connect_timeout: Duration::from_secs(direct.connect_timeout_secs.max(1)),
+            require_tls: direct.require_tls,
             opportunistic_tls: direct.opportunistic_tls,
             rate_limit_per_minute: direct.rate_limit_per_minute,
         })

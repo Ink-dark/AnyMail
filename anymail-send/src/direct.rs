@@ -49,8 +49,12 @@ pub struct DirectConfig {
     pub dkim_key_path: Option<PathBuf>,
     /// Connect/read timeout per MX attempt.
     pub connect_timeout: Duration,
-    /// Opportunistically upgrade to STARTTLS when the MX offers it
-    /// (recommended; matches RFC 3207 MTA-to-MTA behaviour).
+    /// Require a successful STARTTLS upgrade before sending. When true
+    /// (the default), a missing or failing STARTTLS aborts the attempt
+    /// instead of falling back to plaintext.
+    pub require_tls: bool,
+    /// Opportunistically upgrade to STARTTLS when the MX offers it. Only
+    /// consulted when `require_tls` is false.
     pub opportunistic_tls: bool,
     /// Outbound rate limit, messages per minute. Lower this during IP
     /// warm-up (PRD §10).
@@ -65,6 +69,7 @@ impl Default for DirectConfig {
             dkim_selector: Some("default".into()),
             dkim_key_path: None,
             connect_timeout: Duration::from_secs(30),
+            require_tls: true,
             opportunistic_tls: true,
             rate_limit_per_minute: 30,
         }
@@ -388,22 +393,42 @@ impl Sender {
             message: e.to_string(),
         })?;
 
-        // Opportunistic STARTTLS: upgrade when offered, deliver plaintext
-        // otherwise (standard MTA-to-MTA behaviour on port 25).
-        if self.inner.config.opportunistic_tls
-            && conn
-                .server_info()
-                .supports_feature(lettre::transport::smtp::extension::Extension::StartTls)
-        {
-            let params = TlsParameters::builder(mx.to_owned())
-                .dangerous_accept_invalid_hostnames(true)
-                .build()
+        let starttls_offered = conn
+            .server_info()
+            .supports_feature(lettre::transport::smtp::extension::Extension::StartTls);
+        if self.inner.config.require_tls {
+            // Never leak message content to a passive attacker: a missing or
+            // failed upgrade aborts this MX attempt (the queue retries /
+            // bounces) instead of continuing in plaintext.
+            if !starttls_offered {
+                return Err(SendError::Delivery {
+                    host: mx.to_owned(),
+                    message: "MX does not offer STARTTLS but TLS is required".into(),
+                });
+            }
+            let params =
+                TlsParameters::builder(mx.to_owned())
+                    .build()
+                    .map_err(|e| SendError::Delivery {
+                        host: mx.to_owned(),
+                        message: format!("TLS setup: {e}"),
+                    })?;
+            conn.starttls(params, &client_id)
+                .await
                 .map_err(|e| SendError::Delivery {
                     host: mx.to_owned(),
-                    message: format!("TLS setup: {e}"),
+                    message: format!("required STARTTLS failed: {e}"),
                 })?;
+        } else if self.inner.config.opportunistic_tls && starttls_offered {
+            let params =
+                TlsParameters::builder(mx.to_owned())
+                    .build()
+                    .map_err(|e| SendError::Delivery {
+                        host: mx.to_owned(),
+                        message: format!("TLS setup: {e}"),
+                    })?;
             if let Err(e) = conn.starttls(params, &client_id).await {
-                tracing::warn!(mx, error = %e, "STARTTLS upgrade failed, continuing plaintext");
+                tracing::warn!(mx, error = %e, "opportunistic STARTTLS failed, continuing plaintext");
             }
         }
 

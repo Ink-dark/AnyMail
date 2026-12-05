@@ -229,7 +229,10 @@ pub struct DirectSection {
     pub dkim_domain: Option<String>,
     /// Outbound rate limit in messages/minute; keep low during IP warm-up.
     pub rate_limit_per_minute: u32,
-    /// Opportunistic STARTTLS for MTA-to-MTA delivery.
+    /// Require STARTTLS for outbound delivery. When true (default), a missing
+    /// or failing upgrade aborts the attempt instead of sending plaintext.
+    pub require_tls: bool,
+    /// Opportunistic STARTTLS; only used when `require_tls = false`.
     pub opportunistic_tls: bool,
     /// Per-MX connect timeout.
     pub connect_timeout_secs: u64,
@@ -242,6 +245,7 @@ impl Default for DirectSection {
             dkim_key_path: None,
             dkim_domain: None,
             rate_limit_per_minute: 30,
+            require_tls: true,
             opportunistic_tls: true,
             connect_timeout_secs: 30,
         }

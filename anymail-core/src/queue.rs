@@ -143,11 +143,15 @@ pub trait OutboundQueue: Send + Sync {
     ) -> impl Future<Output = Result<Vec<QueueItem>, QueueError>> + Send;
 
     /// Marks a message as delivered.
+    ///
+    /// Returns a [`DeadBatch`] when this is the last outstanding recipient of
+    /// a submission that had other permanent failures, so exactly one DSN is
+    /// emitted per original message.
     fn mark_sent(
         &self,
         id: i64,
         receipt: &Receipt,
-    ) -> impl Future<Output = Result<(), QueueError>> + Send;
+    ) -> impl Future<Output = Result<Option<DeadBatch>, QueueError>> + Send;
 
     /// Reschedules a message for a later attempt.
     fn mark_retry(
@@ -158,11 +162,15 @@ pub trait OutboundQueue: Send + Sync {
     ) -> impl Future<Output = Result<(), QueueError>> + Send;
 
     /// Marks a message as permanently failed.
+    ///
+    /// When this is the last outstanding recipient of a multi-recipient
+    /// submission, returns the envelope sender and every failed recipient so
+    /// the worker can emit exactly one aggregated DSN.
     fn mark_dead(
         &self,
         id: i64,
         error: &str,
-    ) -> impl Future<Output = Result<(), QueueError>> + Send;
+    ) -> impl Future<Output = Result<Option<DeadBatch>, QueueError>> + Send;
 
     /// Current queue counters.
     fn stats(&self) -> impl Future<Output = Result<QueueStats, QueueError>> + Send;
@@ -309,6 +317,17 @@ pub fn failure_action(attempts_made: u32, retryable: bool, cfg: &QueueConfig) ->
     ))
 }
 
+/// Failed recipients of an original submission, used for a single DSN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeadBatch {
+    /// Original envelope sender.
+    pub from: String,
+    /// Recipients that permanently failed.
+    pub recipients: Vec<String>,
+    /// Aggregated per-recipient failure diagnostics.
+    pub diagnostic: String,
+}
+
 /// A delivery status notification ready to enqueue.
 #[derive(Debug, Clone)]
 pub struct Bounce {
@@ -325,11 +344,15 @@ pub struct Bounce {
 /// Returns `None` for null senders, bounce senders and auto-generated
 /// addresses so a failing bounce can never loop.
 pub fn build_dsn(
-    payload: &QueuePayload,
+    from: &str,
+    recipients: &[String],
     diagnostic: &str,
     bounce_from: Option<&str>,
 ) -> Option<Bounce> {
-    let sender = payload.envelope_from();
+    let sender = from;
+    if recipients.is_empty() {
+        return None;
+    }
     let (local, domain) = sender.rsplit_once('@')?;
     if local.is_empty() || domain.is_empty() {
         return None;
@@ -354,7 +377,7 @@ pub fn build_dsn(
     let mut status = String::new();
     status.push_str(&format!("Reporting-MTA: dns; {domain}\r\n"));
     status.push_str(&format!("Arrival-Date: {date}\r\n"));
-    for recipient in payload.recipients() {
+    for recipient in recipients {
         status.push_str("\r\n");
         status.push_str(&format!("Final-Recipient: rfc822; {recipient}\r\n"));
         status.push_str("Action: failed\r\n");
@@ -469,6 +492,35 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
         &self.counters
     }
 
+    /// Enqueues the single aggregated DSN for a finished batch.
+    async fn queue_bounce(&self, queue_id: i64, dead: DeadBatch) {
+        let Some(bounce) = build_dsn(
+            &dead.from,
+            &dead.recipients,
+            &dead.diagnostic,
+            self.cfg.bounce_from.as_deref(),
+        ) else {
+            return;
+        };
+        match self
+            .queue
+            .enqueue_raw(&bounce.from, &bounce.to, &bounce.data)
+            .await
+        {
+            Ok(bounce_id) => tracing::info!(
+                queue_id,
+                recipients = dead.recipients.len(),
+                bounce_id,
+                "queued delivery status notification"
+            ),
+            Err(err) => tracing::error!(
+                queue_id,
+                error = %err,
+                "failed to queue bounce"
+            ),
+        }
+    }
+
     /// Claims and processes one batch of due messages.
     pub async fn run_once(&self) -> Result<BatchOutcome, QueueError> {
         let items = self.queue.claim_due(self.cfg.batch_size).await?;
@@ -490,7 +542,9 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
                         message_id = receipt.message_id.as_deref().unwrap_or(""),
                         "delivered"
                     );
-                    self.queue.mark_sent(id, &receipt).await?;
+                    if let Some(dead) = self.queue.mark_sent(id, &receipt).await? {
+                        self.queue_bounce(id, dead).await;
+                    }
                     self.counters.delivered.fetch_add(1, Ordering::Relaxed);
                     outcome.delivered += 1;
                 }
@@ -517,28 +571,11 @@ impl<Q: OutboundQueue, T: MailTransport> QueueWorker<Q, T> {
                                 "delivery failed permanently"
                             );
                             let diagnostic = err.to_string();
-                            self.queue.mark_dead(id, &diagnostic).await?;
-                            if let Some(bounce) = build_dsn(
-                                &item.payload,
-                                &diagnostic,
-                                self.cfg.bounce_from.as_deref(),
-                            ) {
-                                match self
-                                    .queue
-                                    .enqueue_raw(&bounce.from, &bounce.to, &bounce.data)
-                                    .await
-                                {
-                                    Ok(bounce_id) => tracing::info!(
-                                        queue_id = id,
-                                        bounce_id,
-                                        "queued delivery status notification"
-                                    ),
-                                    Err(bounce_err) => tracing::error!(
-                                        queue_id = id,
-                                        error = %bounce_err,
-                                        "failed to queue bounce"
-                                    ),
-                                }
+                            // Storage returns a batch only for the last
+                            // terminal recipient, so a multi-recipient
+                            // submission yields exactly one DSN.
+                            if let Some(dead) = self.queue.mark_dead(id, &diagnostic).await? {
+                                self.queue_bounce(id, dead).await;
                             }
                             self.counters.dead.fetch_add(1, Ordering::Relaxed);
                             outcome.dead += 1;
@@ -730,9 +767,13 @@ mod tests {
             Ok(pending.drain(..n).collect())
         }
 
-        async fn mark_sent(&self, id: i64, _receipt: &Receipt) -> Result<(), QueueError> {
+        async fn mark_sent(
+            &self,
+            id: i64,
+            _receipt: &Receipt,
+        ) -> Result<Option<DeadBatch>, QueueError> {
             self.sent.lock().unwrap().push(id);
-            Ok(())
+            Ok(None)
         }
 
         async fn mark_retry(
@@ -745,9 +786,9 @@ mod tests {
             Ok(())
         }
 
-        async fn mark_dead(&self, id: i64, _error: &str) -> Result<(), QueueError> {
+        async fn mark_dead(&self, id: i64, _error: &str) -> Result<Option<DeadBatch>, QueueError> {
             self.dead.lock().unwrap().push(id);
-            Ok(())
+            Ok(None)
         }
 
         async fn stats(&self) -> Result<QueueStats, QueueError> {
@@ -877,12 +918,13 @@ mod tests {
 
     #[test]
     fn dsn_is_built_for_failed_mail() {
-        let payload = QueuePayload::Raw {
-            from: "alice@example.com".into(),
-            to: vec!["bob@remote.org".into()],
-            data: b"Subject: hi\r\n\r\nbody\r\n".to_vec(),
-        };
-        let bounce = build_dsn(&payload, "550 5.1.1 user unknown", None).expect("dsn");
+        let bounce = build_dsn(
+            "alice@example.com",
+            &["bob@remote.org".into()],
+            "550 5.1.1 user unknown",
+            None,
+        )
+        .expect("dsn");
         assert_eq!(bounce.from, "MAILER-DAEMON@example.com");
         assert_eq!(bounce.to, vec!["alice@example.com".to_string()]);
         let text = String::from_utf8(bounce.data).unwrap();
@@ -894,40 +936,48 @@ mod tests {
 
     #[test]
     fn dsn_uses_configured_sender_and_blocks_loops() {
-        let payload = QueuePayload::Mail(Mail {
-            from: "alice@example.com".into(),
-            from_alias: None,
-            to: vec!["bob@remote.org".into()],
-            subject: "hi".into(),
-            text: Some("body".into()),
-            html: None,
-        });
-        let bounce = build_dsn(&payload, "boom", Some("bounces@example.com")).expect("dsn");
+        let bounce = build_dsn(
+            "alice@example.com",
+            &["bob@remote.org".into()],
+            "boom",
+            Some("bounces@example.com"),
+        )
+        .expect("dsn");
         assert_eq!(bounce.from, "bounces@example.com");
 
-        let null_sender = QueuePayload::Raw {
-            from: String::new(),
-            to: vec!["bob@remote.org".into()],
-            data: Vec::new(),
-        };
-        assert!(build_dsn(&null_sender, "boom", None).is_none());
+        assert!(build_dsn("", &["bob@remote.org".into()], "boom", None).is_none());
+        assert!(build_dsn(
+            "MAILER-DAEMON@example.com",
+            &["bob@remote.org".into()],
+            "boom",
+            None
+        )
+        .is_none());
+    }
 
-        let daemon = QueuePayload::Raw {
-            from: "MAILER-DAEMON@example.com".into(),
-            to: vec!["bob@remote.org".into()],
-            data: Vec::new(),
-        };
-        assert!(build_dsn(&daemon, "boom", None).is_none());
+    #[test]
+    fn dsn_lists_every_failed_recipient() {
+        let bounce = build_dsn(
+            "alice@example.com",
+            &["a@remote.org".into(), "b@remote.org".into()],
+            "550",
+            None,
+        )
+        .expect("dsn");
+        let text = String::from_utf8(bounce.data).unwrap();
+        assert!(text.contains("Final-Recipient: rfc822; a@remote.org"));
+        assert!(text.contains("Final-Recipient: rfc822; b@remote.org"));
     }
 
     #[test]
     fn dsn_diagnostic_cannot_inject_headers() {
-        let payload = QueuePayload::Raw {
-            from: "alice@example.com".into(),
-            to: vec!["bob@remote.org".into()],
-            data: Vec::new(),
-        };
-        let bounce = build_dsn(&payload, "bad\r\nX-Evil: yes", None).expect("dsn");
+        let bounce = build_dsn(
+            "alice@example.com",
+            &["bob@remote.org".into()],
+            "bad\r\nX-Evil: yes",
+            None,
+        )
+        .expect("dsn");
         let text = String::from_utf8(bounce.data).unwrap();
         // The line break was flattened, so no injected header appears.
         assert!(!text.contains("\r\nX-Evil: yes"));

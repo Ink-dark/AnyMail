@@ -449,6 +449,7 @@ where
                         spf: verdicts.spf.clone(),
                         dkim: verdicts.dkim.clone(),
                         dmarc: verdicts.dmarc.clone(),
+                        quarantine: verdicts.dmarc_quarantine(),
                         received_at: chrono::Utc::now().timestamp(),
                     };
                     match ctx.handler.deliver(incoming).await {

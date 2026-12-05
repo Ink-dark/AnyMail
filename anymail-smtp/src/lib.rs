@@ -55,6 +55,8 @@ pub struct IncomingMessage {
     pub dkim: String,
     /// DMARC verdict (`pass`, `fail`, `none`, …).
     pub dmarc: String,
+    /// Deliver to the recipient's `Quarantine` folder instead of `INBOX`.
+    pub quarantine: bool,
     pub received_at: i64,
 }
 
@@ -77,6 +79,17 @@ pub struct MailHandler {
     attachments: Arc<dyn AttachmentStore>,
     attachment_threshold: u64,
     mailbox_quota_bytes: u64,
+}
+
+/// Destination mailbox for a recipient. DMARC-quarantined mail is delivered
+/// to a dedicated folder so it can be reviewed without reaching the inbox.
+fn mailbox_for(recipient: &str, quarantine: bool) -> String {
+    let base = recipient.to_ascii_lowercase();
+    if quarantine {
+        format!("{base}/Quarantine")
+    } else {
+        base
+    }
 }
 
 impl MailHandler {
@@ -123,7 +136,7 @@ impl MailHandler {
 
         if self.mailbox_quota_bytes > 0 {
             for recipient in &msg.recipients {
-                let mailbox = recipient.to_ascii_lowercase();
+                let mailbox = mailbox_for(recipient, msg.quarantine);
                 let usage = self
                     .db
                     .mailbox_usage(&mailbox)
@@ -136,14 +149,15 @@ impl MailHandler {
 
         let mut ids = Vec::with_capacity(msg.recipients.len());
         for recipient in &msg.recipients {
+            let mailbox = mailbox_for(recipient, msg.quarantine);
             let path = self
                 .maildir
-                .deliver(recipient, &raw)
+                .deliver(&mailbox, &raw)
                 .map_err(|e| HandlerError::Storage(e.to_string()))?;
             let id = self
                 .db
                 .insert_message(&ReceivedMessage {
-                    mailbox: recipient.to_ascii_lowercase(),
+                    mailbox,
                     sender: msg.sender.clone(),
                     subject: subject.clone(),
                     message_id: mail_parser::MessageParser::default()

@@ -5,12 +5,13 @@
 //! to `spawn_blocking` so the runtime is never blocked on disk I/O.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anymail_core::queue::{
-    decode_payload, encode_payload, OutboundQueue, QueueError, QueueItem, QueuePayload, QueueStats,
-    QueueStatus,
+    decode_payload, encode_payload, DeadBatch, OutboundQueue, QueueError, QueueItem, QueuePayload,
+    QueueStats, QueueStatus,
 };
 use anymail_core::{Mail, Receipt};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -21,6 +22,9 @@ use crate::{AttachmentRef, StoreError, StoreResult};
 fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
+
+/// Distinguishes batches created within the same second.
+static BATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Case-insensitive membership test for a space-separated IMAP flag list.
 fn has_flag(flags: &str, wanted: &str) -> bool {
@@ -170,10 +174,25 @@ impl Database {
                 last_error      TEXT,
                 receipt         TEXT,
                 created_at      INTEGER NOT NULL,
-                updated_at      INTEGER NOT NULL
+                updated_at      INTEGER NOT NULL,
+                batch_id        TEXT,
+                blob_id         INTEGER,
+                envelope_from   TEXT,
+                recipient       TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_queue_due
                 ON outbound_queue (status, next_attempt_at);
+            CREATE INDEX IF NOT EXISTS idx_queue_blob
+                ON outbound_queue (blob_id);
+            CREATE INDEX IF NOT EXISTS idx_queue_batch
+                ON outbound_queue (batch_id);
+
+            -- Raw messages shared by every per-recipient queue row.
+            CREATE TABLE IF NOT EXISTS queue_blobs (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                data       BLOB    NOT NULL,
+                created_at INTEGER NOT NULL
+            );
 
             CREATE TABLE IF NOT EXISTS message_flags (
                 message_id INTEGER PRIMARY KEY,
@@ -191,6 +210,10 @@ impl Database {
         // the current schema first.
         ensure_column(&conn, "messages", "dkim", "TEXT")?;
         ensure_column(&conn, "messages", "dmarc", "TEXT")?;
+        ensure_column(&conn, "outbound_queue", "batch_id", "TEXT")?;
+        ensure_column(&conn, "outbound_queue", "blob_id", "INTEGER")?;
+        ensure_column(&conn, "outbound_queue", "envelope_from", "TEXT")?;
+        ensure_column(&conn, "outbound_queue", "recipient", "TEXT")?;
         Ok(())
     }
 
@@ -215,18 +238,47 @@ impl Database {
         .map_err(|e| QueueError::Storage(format!("blocking task panicked: {e}")))?
     }
 
-    /// Serializes and inserts one queue payload.
-    async fn enqueue_payload(&self, payload: QueuePayload) -> Result<i64, QueueError> {
-        let envelope = serde_json::to_string(&encode_payload(&payload))?;
+    /// Inserts every recipient row in one transaction.
+    ///
+    /// `blob` holds the raw message once; rows reference it through
+    /// `blob_id` instead of each carrying a full copy.
+    async fn enqueue_batch(
+        &self,
+        payloads: Vec<QueuePayload>,
+        recipients: Vec<String>,
+        envelope_from: String,
+        blob: Option<Vec<u8>>,
+    ) -> Result<i64, QueueError> {
         self.blocking(move |conn| {
             let ts = now();
-            conn.execute(
-                "INSERT INTO outbound_queue
-                     (envelope, status, attempts, next_attempt_at, created_at, updated_at)
-                 VALUES (?1, 'pending', 0, ?2, ?2, ?2)",
-                params![envelope, ts],
-            )?;
-            Ok(conn.last_insert_rowid())
+            let batch_id = format!("b{ts}-{}", BATCH_COUNTER.fetch_add(1, Ordering::Relaxed));
+            let tx = conn.transaction()?;
+            let blob_id = match blob {
+                Some(data) => {
+                    tx.execute(
+                        "INSERT INTO queue_blobs (data, created_at) VALUES (?1, ?2)",
+                        params![data, ts],
+                    )?;
+                    Some(tx.last_insert_rowid())
+                }
+                None => None,
+            };
+            let mut first = None;
+            for (payload, recipient) in payloads.iter().zip(recipients.iter()) {
+                let envelope = serde_json::to_string(&encode_payload(payload))?;
+                tx.execute(
+                    "INSERT INTO outbound_queue
+                         (envelope, status, attempts, next_attempt_at, created_at, updated_at,
+                          batch_id, blob_id, envelope_from, recipient)
+                     VALUES (?1, 'pending', 0, ?2, ?2, ?2, ?3, ?4, ?5, ?6)",
+                    params![envelope, ts, batch_id, blob_id, envelope_from, recipient],
+                )?;
+                if first.is_none() {
+                    first = Some(tx.last_insert_rowid());
+                }
+            }
+            tx.commit()?;
+            Ok(first.unwrap_or(0))
         })
         .await
     }
@@ -671,6 +723,105 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, kind: &str) -> St
     Ok(())
 }
 
+/// Cleans up a terminal queue row's shared blob and decides whether its
+/// submission batch is finished.
+///
+/// Returns a [`DeadBatch`] exactly once per original submission — when the
+/// last recipient reaches a terminal state and at least one recipient failed.
+fn finish_queue_row(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    trigger_dead: bool,
+) -> StoreResult<Option<DeadBatch>> {
+    let (envelope, blob_id, batch_id, envelope_from, last_error): (
+        String,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) = tx.query_row(
+        "SELECT envelope, blob_id, batch_id, envelope_from, last_error
+         FROM outbound_queue WHERE id = ?1",
+        params![id],
+        |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        },
+    )?;
+
+    if let Some(blob_id) = blob_id {
+        let remaining: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM outbound_queue
+             WHERE blob_id = ?1 AND status = 'pending'",
+            params![blob_id],
+            |row| row.get(0),
+        )?;
+        if remaining == 0 {
+            tx.execute("DELETE FROM queue_blobs WHERE id = ?1", params![blob_id])?;
+        }
+    }
+
+    let Some(batch_id) = batch_id else {
+        // Row enqueued before batches existed (or a standalone DSN).
+        if !trigger_dead {
+            return Ok(None);
+        }
+        let value: serde_json::Value = serde_json::from_str(&envelope)?;
+        let payload = decode_payload(&value).map_err(|e| StoreError::Other(e.to_string()))?;
+        return Ok(Some(DeadBatch {
+            from: payload.envelope_from().to_owned(),
+            recipients: payload.recipients().to_vec(),
+            diagnostic: last_error.unwrap_or_default(),
+        }));
+    };
+
+    let pending: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM outbound_queue
+         WHERE batch_id = ?1 AND status = 'pending'",
+        params![batch_id],
+        |row| row.get(0),
+    )?;
+    if pending > 0 {
+        return Ok(None);
+    }
+
+    let mut stmt = tx.prepare(
+        "SELECT recipient, COALESCE(last_error, 'delivery failed')
+         FROM outbound_queue
+         WHERE batch_id = ?1 AND status = 'dead'
+         ORDER BY id",
+    )?;
+    let failed = stmt
+        .query_map(params![batch_id], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(stmt);
+
+    if failed.is_empty() {
+        return Ok(None);
+    }
+    let recipients: Vec<String> = failed.iter().filter_map(|(r, _)| r.clone()).collect();
+    let diagnostic = failed
+        .iter()
+        .map(|(recipient, error)| match recipient {
+            Some(recipient) => format!("{recipient}: {error}"),
+            None => error.clone(),
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    Ok(Some(DeadBatch {
+        from: envelope_from.unwrap_or_default(),
+        recipients,
+        diagnostic,
+    }))
+}
+
 fn row_to_message(row: &Row<'_>) -> rusqlite::Result<StoreResult<StoredMessage>> {
     let attachments_raw: String = row.get(10)?;
     let attachments = match serde_json::from_str::<Vec<AttachmentRef>>(&attachments_raw) {
@@ -704,32 +855,35 @@ impl OutboundQueue for Database {
         if mail.to.is_empty() {
             return Err(QueueError::Storage("no recipients".into()));
         }
-        let mut first = None;
-        for recipient in mail.to.clone() {
-            let mut single = mail.clone();
-            single.to = vec![recipient];
-            let id = self.enqueue_payload(QueuePayload::Mail(single)).await?;
-            first.get_or_insert(id);
-        }
-        Ok(first.unwrap_or_default())
+        let recipients = mail.to.clone();
+        let payloads = recipients
+            .iter()
+            .map(|recipient| {
+                let mut single = mail.clone();
+                single.to = vec![recipient.clone()];
+                QueuePayload::Mail(single)
+            })
+            .collect();
+        self.enqueue_batch(payloads, recipients, mail.from.clone(), None)
+            .await
     }
 
     async fn enqueue_raw(&self, from: &str, to: &[String], data: &[u8]) -> Result<i64, QueueError> {
         if to.is_empty() {
             return Err(QueueError::Storage("no recipients".into()));
         }
-        let mut first = None;
-        for recipient in to {
-            let id = self
-                .enqueue_payload(QueuePayload::Raw {
-                    from: from.to_owned(),
-                    to: vec![recipient.clone()],
-                    data: data.to_vec(),
-                })
-                .await?;
-            first.get_or_insert(id);
-        }
-        Ok(first.unwrap_or_default())
+        // The raw bytes live in `queue_blobs`; each row only carries its
+        // recipient and a reference to the shared blob.
+        let payloads = to
+            .iter()
+            .map(|recipient| QueuePayload::Raw {
+                from: from.to_owned(),
+                to: vec![recipient.clone()],
+                data: Vec::new(),
+            })
+            .collect();
+        self.enqueue_batch(payloads, to.to_vec(), from.to_owned(), Some(data.to_vec()))
+            .await
     }
 
     async fn claim_due(&self, limit: usize) -> Result<Vec<QueueItem>, QueueError> {
@@ -740,7 +894,7 @@ impl OutboundQueue for Database {
             const LEASE_SECS: i64 = 300;
             let tx = conn.transaction()?;
             let mut stmt = tx.prepare(
-                "SELECT id, envelope, attempts FROM outbound_queue
+                "SELECT id, envelope, attempts, blob_id FROM outbound_queue
                  WHERE status = 'pending' AND next_attempt_at <= ?1
                  ORDER BY next_attempt_at ASC LIMIT ?2",
             )?;
@@ -750,13 +904,14 @@ impl OutboundQueue for Database {
                         r.get::<_, i64>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(stmt);
 
             let mut items = Vec::with_capacity(rows.len());
-            for (id, envelope, attempts) in rows {
+            for (id, envelope, attempts, blob_id) in rows {
                 tx.execute(
                     "UPDATE outbound_queue
                      SET attempts = attempts + 1, next_attempt_at = ?2, updated_at = ?3
@@ -764,8 +919,18 @@ impl OutboundQueue for Database {
                     params![id, ts + LEASE_SECS, ts],
                 )?;
                 let value: serde_json::Value = serde_json::from_str(&envelope)?;
-                let payload =
+                let mut payload =
                     decode_payload(&value).map_err(|e| StoreError::Other(e.to_string()))?;
+                if let Some(blob_id) = blob_id {
+                    let data: Vec<u8> = tx.query_row(
+                        "SELECT data FROM queue_blobs WHERE id = ?1",
+                        params![blob_id],
+                        |r| r.get(0),
+                    )?;
+                    if let QueuePayload::Raw { data: bytes, .. } = &mut payload {
+                        *bytes = data;
+                    }
+                }
                 items.push(QueueItem {
                     id,
                     payload,
@@ -778,7 +943,7 @@ impl OutboundQueue for Database {
         .await
     }
 
-    async fn mark_sent(&self, id: i64, receipt: &Receipt) -> Result<(), QueueError> {
+    async fn mark_sent(&self, id: i64, receipt: &Receipt) -> Result<Option<DeadBatch>, QueueError> {
         let receipt = serde_json::json!({
             "backend": receipt.backend,
             "message_id": receipt.message_id,
@@ -787,13 +952,16 @@ impl OutboundQueue for Database {
         })
         .to_string();
         self.blocking(move |conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
                 "UPDATE outbound_queue
                  SET status = 'sent', receipt = ?2, last_error = NULL, updated_at = ?3
                  WHERE id = ?1",
                 params![id, receipt, now()],
             )?;
-            Ok(())
+            let dead = finish_queue_row(&tx, id, false)?;
+            tx.commit()?;
+            Ok(dead)
         })
         .await
     }
@@ -813,16 +981,19 @@ impl OutboundQueue for Database {
         .await
     }
 
-    async fn mark_dead(&self, id: i64, error: &str) -> Result<(), QueueError> {
+    async fn mark_dead(&self, id: i64, error: &str) -> Result<Option<DeadBatch>, QueueError> {
         let error = error.to_owned();
         self.blocking(move |conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            tx.execute(
                 "UPDATE outbound_queue
                  SET status = 'dead', last_error = ?2, updated_at = ?3
                  WHERE id = ?1",
                 params![id, error, now()],
             )?;
-            Ok(())
+            let dead = finish_queue_row(&tx, id, true)?;
+            tx.commit()?;
+            Ok(dead)
         })
         .await
     }
@@ -1116,6 +1287,74 @@ mod tests {
         assert!(claimed
             .iter()
             .all(|item| item.payload.recipients().len() == 1));
+    }
+
+    #[tokio::test]
+    async fn one_batch_shares_one_blob_and_emits_one_dsn() {
+        let db = db();
+        let raw = b"From: you@example.com\r\n\r\nhello\r\n";
+        db.enqueue_raw(
+            "you@example.com",
+            &["a@remote.org".into(), "b@remote.org".into()],
+            raw,
+        )
+        .await
+        .unwrap();
+
+        let blobs: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM queue_blobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(blobs, 1, "both rows share a single raw blob");
+
+        let items = db.claim_due(10).await.unwrap();
+        assert_eq!(items.len(), 2);
+        // First terminal row must not bounce yet.
+        assert!(db
+            .mark_dead(items[0].id, "550 5.1.1 a")
+            .await
+            .unwrap()
+            .is_none());
+        let batch = db
+            .mark_dead(items[1].id, "550 5.1.1 b")
+            .await
+            .unwrap()
+            .expect("last terminal row finishes the batch");
+        assert_eq!(batch.from, "you@example.com");
+        let mut recipients = batch.recipients.clone();
+        recipients.sort();
+        assert_eq!(
+            recipients,
+            vec!["a@remote.org".to_string(), "b@remote.org".to_string()]
+        );
+        assert!(batch.diagnostic.contains("a@remote.org"));
+        assert!(batch.diagnostic.contains("b@remote.org"));
+
+        let blobs: i64 = db
+            .lock()
+            .query_row("SELECT COUNT(*) FROM queue_blobs", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(blobs, 0, "blob is removed once every row is terminal");
+    }
+
+    #[tokio::test]
+    async fn a_successful_final_recipient_still_reports_earlier_failures() {
+        let db = db();
+        db.enqueue_raw(
+            "you@example.com",
+            &["bad@remote.org".into(), "good@remote.org".into()],
+            b"From: you@example.com\r\n\r\nhello\r\n",
+        )
+        .await
+        .unwrap();
+        let items = db.claim_due(10).await.unwrap();
+        assert!(db.mark_dead(items[0].id, "550").await.unwrap().is_none());
+        let batch = db
+            .mark_sent(items[1].id, &Receipt::default())
+            .await
+            .unwrap()
+            .expect("final successful row reports the earlier failure");
+        assert_eq!(batch.recipients, vec!["bad@remote.org".to_string()]);
     }
 
     #[test]
